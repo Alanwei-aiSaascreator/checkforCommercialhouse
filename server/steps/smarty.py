@@ -198,6 +198,43 @@ def _suffix_changed(address: str, components: dict) -> str:
     return ""
 
 
+def _footnote_codes(analysis: dict) -> list:
+    """脚注按 2 字符一组切片（"AABBR1" → ["AA","BB","R1"]）。
+    脚注码都是 2 字符，不能用子串包含判定（会误伤 "ABBR5" 这类拼接）。"""
+    foot = analysis.get("dpv_footnotes") or ""
+    foot = ",".join(foot) if isinstance(foot, list) else str(foot)
+    return [foot[i:i + 2].upper() for i in range(0, len(foot), 2)
+            if len(foot[i:i + 2]) == 2]
+
+
+def _deliverability_reject(analysis: dict) -> tuple:
+    """可投递性完整判定（USPS 官方公式 + 反欺诈标记）。
+
+    官方公式：USPS 可投递 = dpv_vacant=N 且 dpv_no_stat=N 且脚注无 R7。
+    返回 (是否淘汰, 红卡行标签, 明细文案)；不淘汰返回 ("", "", "")。
+    已含 dpv_match=Y 前提下调用（dpv!=Y 的走原有 fail 分支）。
+    """
+    codes = _footnote_codes(analysis)
+    # 1) CMRA：dpv_cmra=Y 或脚注 RR/R1——私人邮箱代办点，官网红色感叹号（2026-11-30 用户要求）
+    if analysis.get("dpv_cmra") == "Y" or any(k in codes for k in ("RR", "R1")):
+        return (True, "CMRA 私人邮箱",
+                "dpv_cmra = Y（该地址是商业邮件代收机构/私人邮箱，Smarty 显示红色感叹号）")
+    # 2) 空置：90 天以上无邮件往来，官网红旗
+    if analysis.get("dpv_vacant") == "Y":
+        return (True, "房产占用状态", "dpv_vacant = Y（房产空置）")
+    # 3) NoStat：投递点未建立/已被 USPS 停设，非可投递地址
+    if analysis.get("dpv_no_stat") == "Y":
+        return (True, "投递点状态", "dpv_no_stat = Y（USPS 无投递点，不可投递）")
+    # 4) R7：邮编级不可投递（phantom route）
+    if "R7" in codes:
+        return (True, "投递范围", "footnotes 含 R7（该邮编区域不可投递）")
+    # 5) 其余 R 系早期预警码（R2/R3/R5…，EWS 在建/暂不可投递；RR/R1/R7 已在前面处理）
+    ews = [c for c in codes if c.startswith("R") and c != "RR" and c[1:].isdigit()]
+    if ews:
+        return (True, "早期预警", f"footnotes 含 {ews}（地址在建/暂不可投递，EWS 早期预警）")
+    return ("", "", "")
+
+
 def standardize_address(address: str, tag: str = "smarty") -> dict:
     """只拿 USPS 标准地址，不渲染截图、不写记录——批量纠正地址用。
 
@@ -252,10 +289,11 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
 
     status = ("pass" if dpv in ("Y", "S") else
               "missing" if dpv == "D" or "N1" in foot.upper() else "fail")
-    # CMRA（私人邮箱）与 verify_address 对齐：dpv_cmra=Y / 脚注 RR·R1 → fail
-    if status == "pass" and (analysis.get("dpv_cmra") == "Y"
-                             or any(k in foot.upper() for k in ("RR", "R1"))):
-        status = "fail"
+    # 可投递性完整判定与 verify_address 对齐（CMRA/空置/NoStat/R7/EWS）
+    if status == "pass":
+        reject, _l, _d = _deliverability_reject(analysis)
+        if reject:
+            status = "fail"
     if status in ("pass", "missing"):
         store.smarty_cache_put(norm, status, standard)
     return {"status": status, "standard": standard, "cached": False,
@@ -348,33 +386,26 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
         range_note = f"（输入为门牌号区间，已采用 Smarty 门牌号：{components.get('primary_number', '')}）"
 
     if dpv == "Y":
-        # CMRA（Commercial Mail Receiving Agency，商业邮件代收机构/私人邮箱）：
-        # dpv_cmra=Y 表示该地址是 UPS Store 之类的私人邮箱代办点——地址格式本身有效，
-        # 但 Smarty 官网查询时会打红色感叹号（"I Confirmed CMRA; private mailbox data missing"）。
-        # 用户要求：地址格式正确的情况下不允许出现红色感叹号 → CMRA 地址一律判不通过。
-        # （脚注 RR/R1 也是 CMRA 标记，双保险检测）
-        cmra = (analysis.get("dpv_cmra") == "Y"
-                or any(k in footnotes.upper() for k in ("RR", "R1")))
-        if cmra:
+        # 可投递性完整判定：CMRA/空置/NoStat/R7/EWS（官方公式，详见 _deliverability_reject）
+        reject, rlabel, rdetail = _deliverability_reject(analysis)
+        if reject:
             store.smarty_cache_put(norm, "fail")
             shot = _result_card(tag, address, ok=False, lines=[
                 ("DPV 送验匹配", True, f"dpv_match = Y（footnotes: {footnotes or '无'}）"),
-                ("CMRA 私人邮箱", False,
-                 "dpv_cmra = Y（该地址是商业邮件代收机构/私人邮箱，Smarty 显示红色感叹号）"),
+                (rlabel, False, rdetail),
             ])
             return {"status": "fail",
-                    "message": "该地址是 CMRA 私人邮箱（dpv_cmra=Y，Smarty 显示红色感叹号），按 SOP 直接淘汰",
+                    "message": f"{rlabel}：{rdetail.split('（')[0].strip()}，按 SOP 直接淘汰",
                     "screenshot": shot, "standard_address": ""}
-        vacant = analysis.get("dpv_vacant") == "Y"
-        if vacant:
-            # SOP 常见问题：房产空置 → 直接淘汰
-            store.smarty_cache_put(norm, "fail")
+        # 防御性 C1（官方组合 dpv=Y 不带 C1，若出现视为缺房间号而非双绿）
+        if "C1" in _footnote_codes(analysis):
+            store.smarty_cache_put(norm, "missing")
             shot = _result_card(tag, address, ok=False, lines=[
-                ("DPV 送验匹配", True, f"dpv_match = Y"),
-                ("房产占用状态", False, "dpv_vacant = Y（房产空置）"),
+                ("DPV 送验匹配", True, f"dpv_match = Y（footnotes: {footnotes or '无'}）"),
+                ("房间号（二级地址）", False, "次要信息必需但未匹配（C1）"),
             ])
             return {"status": "fail",
-                    "message": "房产空置（dpv_vacant=Y），按 SOP 直接淘汰",
+                    "message": "地址有效但缺房间号（footnotes 含 C1），missing secondary",
                     "screenshot": shot, "standard_address": ""}
         store.smarty_cache_put(norm, "pass", standard)
         shot = _result_card(tag, address, ok=True, lines=[
@@ -388,7 +419,8 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
         return {"status": "pass", "message": msg,
                 "screenshot": shot, "standard_address": standard}
 
-    if dpv == "D" or "N1" in footnotes.upper():
+    # Cycle O 后 C1=次要信息必需但未匹配，与 N1（缺失必需次要）同路 → Suite 挖掘
+    if dpv == "D" or "N1" in footnotes.upper() or "C1" in _footnote_codes(analysis):
         # 主地址有效但缺二级（房间号）→ 触发 Suite 挖掘重验
         # 缓存状态用 missing 区分于普通 fail（命中时才能继续触发 Suite 挖掘）
         store.smarty_cache_put(norm, "missing")
