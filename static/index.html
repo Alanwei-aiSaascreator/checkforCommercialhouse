@@ -850,6 +850,21 @@ $("#exportBtn").onclick = () => {
   window.open("/api/export?conclusion=" + encodeURIComponent("通过")
               + (src ? "&source=" + encodeURIComponent(src) : "")
               + (date ? "&date=" + encodeURIComponent(date) : ""), "_blank");
+  // 缺照片的记录在后台补（数据源原图→街景），轮询进度提示用户；
+  // 补完再导一次就是全图版本
+  let backfillTicks = 0;
+  const timer = setInterval(async () => {
+    try {
+      const s = await (await fetch("/api/photo-backfill-status")).json();
+      if (s.running) {
+        backfillTicks = 0;
+        appendLog(`[导出] 正在后台补房源照片 ${s.done}/${s.total}（本次导出已先行下载；补完后再导一次即全图版）`, "warn");
+      } else if (++backfillTicks > 3) {
+        clearInterval(timer);
+        if (s.total > 0) appendLog("[导出] 后台补图完成，重新点「导出Excel」即为全图版本", "pass");
+      }
+    } catch (e) { clearInterval(timer); }
+  }, 5000);
 };
 /* 单条导出：只把这一条记录导成 Excel */
 function exportOne(id, conclusion) {

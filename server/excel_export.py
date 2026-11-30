@@ -108,53 +108,61 @@ def _embed(ws, col_idx: int, row_idx: int, img_path: str, offset_col: int = 0):
             ws.cell(row=row_idx, column=col_idx, value="截图加载失败")
 
 
-def _ensure_display_photos(records: list, progress=None) -> None:
-    """导出前兜底：房源照片为空的记录当场补一张展示图并写回记录。
+_BACKFILL_STATE = {"running": False, "done": 0, "total": 0, "stop": False}
 
-    顺序：① 数据源详情页原图（主配置/feeds 配置）→ ② Google 街景正对建筑。
-    用户要求：导出里不能有「无房源照片」——CBRE 等抓不到原图的用街景。
-    只在导出进程中执行（浏览器按线程隔离，不与任务冲突）；补到的图
-    挂进 records.screenshots 永久生效，下次导出不再重抓。"""
+
+def backfill_status() -> dict:
+    """后台补图进度（/api/export 挂起前前端可轮询 /api/photo-backfill-status）。"""
+    return dict(_BACKFILL_STATE)
+
+
+def _backfill_worker(records: list) -> None:
+    """后台线程：逐条补展示图并永久写回记录。导出本身不再等它。"""
     from .steps import streetview
 
-    need = []
-    for r in records:
-        shots = r.get("screenshots") or []
-        if not any("photo" in Path(p or "").name.lower() for p in shots):
-            if (r.get("address") or "").strip() or (r.get("listing_url") or "").strip():
-                need.append(r)
-    if not need:
-        return
-    total = len(need)
-    print(f"[导出兜底] {total} 条记录无房源照片，开始补图（数据源原图 → 街景兜底）...")
-    for ns in ("", "chrome_profile_feeds"):
-        browser.set_worker_ns(ns)
-        remaining = []
-        for k, r in enumerate(need, 1):
-            rid, url, addr = r["id"], r.get("listing_url") or "", r.get("address") or ""
-            tag = f"r{rid}"
-            paths = []
-            if url:
-                try:
-                    paths = streetview.grab_listing_photos(url, tag=tag) or []
-                except Exception:
-                    paths = []
-            if paths:
-                store.update_record(rid, screenshots=[s for s in (r.get("screenshots") or []) if s] + paths)
-                r["screenshots"] = (r.get("screenshots") or []) + paths
-                print(f"  [{k}/{total}] #{rid} ✓ 数据源原图 {len(paths)} 张")
-            else:
-                remaining.append(r)
-            if progress:
-                progress(k, total)
-        need = remaining
+    try:
+        need = []
+        for r in records:
+            shots = r.get("screenshots") or []
+            if not any("photo" in Path(p or "").name.lower() for p in shots):
+                if (r.get("address") or "").strip() or (r.get("listing_url") or "").strip():
+                    need.append(r)
+        _BACKFILL_STATE["total"] = len(need)
         if not need:
-            break
-    # ② 街景兜底（数据源都拿不到的）
-    if need:
+            return
+        total = len(need)
+        print(f"[导出兜底] {total} 条记录无房源照片，后台补图开始（数据源原图 → 街景兜底）...")
+        for ns in ("", "chrome_profile_feeds"):
+            browser.set_worker_ns(ns)
+            remaining = []
+            for k, r in enumerate(need, 1):
+                if _BACKFILL_STATE["stop"]:
+                    return
+                rid, url = r["id"], r.get("listing_url") or ""
+                tag = f"r{rid}"
+                paths = []
+                if url:
+                    try:
+                        paths = streetview.grab_listing_photos(url, tag=tag) or []
+                    except Exception:
+                        paths = []
+                if paths:
+                    store.update_record(rid, screenshots=[s for s in (r.get("screenshots") or []) if s] + paths)
+                    r["screenshots"] = (r.get("screenshots") or []) + paths
+                    print(f"  [{k}/{total}] #{rid} ✓ 数据源原图 {len(paths)} 张")
+                else:
+                    remaining.append(r)
+                _BACKFILL_STATE["done"] = k
+            need = remaining
+            if not need:
+                break
+        # ② 街景兜底（数据源都拿不到的）
         for k, r in enumerate(need, 1):
+            if _BACKFILL_STATE["stop"]:
+                return
             rid, addr = r["id"], (r.get("address") or "").strip()
             if not addr:
+                _BACKFILL_STATE["done"] += 1
                 continue
             try:
                 paths = streetview.grab_streetview_as_photo(addr, f"r{rid}") or []
@@ -163,28 +171,61 @@ def _ensure_display_photos(records: list, progress=None) -> None:
             if paths:
                 store.update_record(rid, screenshots=[s for s in (r.get("screenshots") or []) if s] + paths)
                 r["screenshots"] = (r.get("screenshots") or []) + paths
-                print(f"  [{k}/{len(need)}] #{rid} ✓ Google 街景充当展示图")
+                print(f"  [街景 {k}/{len(need)}] #{rid} ✓ Google 街景充当展示图")
             else:
-                print(f"  [{k}/{len(need)}] #{rid} ✗ 数据源与街景均不可得")
-    try:
-        browser.close_current()
-    except Exception:
-        pass
+                print(f"  [街景 {k}/{len(need)}] #{rid} ✗ 数据源与街景均不可得")
+            _BACKFILL_STATE["done"] += 1
+    finally:
+        try:
+            browser.close_current()
+        except Exception:
+            pass
+        print(f"[导出兜底] 后台补图结束（本轮完成 {_BACKFILL_STATE['done']}"
+              f"/{_BACKFILL_STATE['total']}），下次导出直接用现成图。")
+        _BACKFILL_STATE["running"] = False
+
+
+def start_photo_backfill_async(records: list) -> bool:
+    """启动后台补图线程。已有线程在跑则返回 False（不重复开）。"""
+    import threading
+    if _BACKFILL_STATE["running"]:
+        return False
+    _BACKFILL_STATE.update(running=True, done=0, total=0, stop=False)
+    threading.Thread(target=_backfill_worker, args=(records,),
+                     daemon=True, name="photo-backfill").start()
+    return True
 
 
 def export_records(records: list, sheet_name: str = "核查通过记录",
                    out_path: str = "") -> str:
-    """records：store.list_records() 过滤后的列表（顺序按导出先后）。返回 xlsx 路径。"""
+    """records：store.list_records() 过滤后的列表（顺序按导出先后）。返回 xlsx 路径。
+
+    缺照片的记录不在本次导出里等（导出立即完成）；后台线程补图写库，
+    下次导出就带上。前端在导出后轮询 /api/photo-backfill-status 提示用户。"""
+    missing = [r for r in records
+               if not any("photo" in Path(p or "").name.lower()
+                          for p in (r.get("screenshots") or []))
+               and ((r.get("address") or "").strip()
+                    or (r.get("listing_url") or "").strip())]
+    if missing:
+        # 先复用库里现成的：上次后台补图可能刚写完
+        fresh = {r["id"]: r for r in store.list_records()}
+        for r in records:
+            if r["id"] in fresh:
+                r["screenshots"] = fresh[r["id"]].get("screenshots") or r.get("screenshots")
+        still = [r for r in records
+                 if not any("photo" in Path(p or "").name.lower()
+                            for p in (r.get("screenshots") or []))
+                 and ((r.get("address") or "").strip()
+                      or (r.get("listing_url") or "").strip())]
+        if still:
+            started = start_photo_backfill_async(still)
+            print(f"[导出兜底] {len(still)} 条缺照片，本次导出先用现有图；"
+                  f"后台补图{'已启动' if started else '进行中'}，下次导出自动带上。")
+
     wb = Workbook()
     ws = wb.active
     ws.title = (sheet_name or "核查记录")[:31]  # Excel sheet 名上限 31 字符
-
-    # 导出前兜底：无房源照片的记录当场补图（数据源原图 → 街景），不能出现「无照片」
-    try:
-        _ensure_display_photos(records)
-    except Exception as e:
-        print(f"[导出兜底] 异常（继续导出已有图片）：{type(e).__name__}: {e}")
-
     header_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
     header_fill = PatternFill("solid", start_color="0B6B4F")
     body_font = Font(name="Arial", size=11)

@@ -678,6 +678,12 @@ def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
                         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+@app.get("/api/photo-backfill-status")
+def api_photo_backfill_status():
+    """后台补图进度（导出时缺照片的记录在后台补，前端轮询提示用户）。"""
+    return excel_export.backfill_status()
+
+
 def _json(obj) -> str:
     import json
     return json.dumps(obj, ensure_ascii=False)
