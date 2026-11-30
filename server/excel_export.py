@@ -13,7 +13,8 @@ from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from . import config
+from . import config, store
+from . import browser
 
 COLUMNS = ["编码", "序号", "地址", "价格", "面积/人数", "中介姓名", "电话",
            "网址", "smarty截图", "房源照片", "查重截图", "邮箱", "数据源"]
@@ -107,12 +108,82 @@ def _embed(ws, col_idx: int, row_idx: int, img_path: str, offset_col: int = 0):
             ws.cell(row=row_idx, column=col_idx, value="截图加载失败")
 
 
+def _ensure_display_photos(records: list, progress=None) -> None:
+    """导出前兜底：房源照片为空的记录当场补一张展示图并写回记录。
+
+    顺序：① 数据源详情页原图（主配置/feeds 配置）→ ② Google 街景正对建筑。
+    用户要求：导出里不能有「无房源照片」——CBRE 等抓不到原图的用街景。
+    只在导出进程中执行（浏览器按线程隔离，不与任务冲突）；补到的图
+    挂进 records.screenshots 永久生效，下次导出不再重抓。"""
+    from .steps import streetview
+
+    need = []
+    for r in records:
+        shots = r.get("screenshots") or []
+        if not any("photo" in Path(p or "").name.lower() for p in shots):
+            if (r.get("address") or "").strip() or (r.get("listing_url") or "").strip():
+                need.append(r)
+    if not need:
+        return
+    total = len(need)
+    print(f"[导出兜底] {total} 条记录无房源照片，开始补图（数据源原图 → 街景兜底）...")
+    for ns in ("", "chrome_profile_feeds"):
+        browser.set_worker_ns(ns)
+        remaining = []
+        for k, r in enumerate(need, 1):
+            rid, url, addr = r["id"], r.get("listing_url") or "", r.get("address") or ""
+            tag = f"r{rid}"
+            paths = []
+            if url:
+                try:
+                    paths = streetview.grab_listing_photos(url, tag=tag) or []
+                except Exception:
+                    paths = []
+            if paths:
+                store.update_record(rid, screenshots=[s for s in (r.get("screenshots") or []) if s] + paths)
+                r["screenshots"] = (r.get("screenshots") or []) + paths
+                print(f"  [{k}/{total}] #{rid} ✓ 数据源原图 {len(paths)} 张")
+            else:
+                remaining.append(r)
+            if progress:
+                progress(k, total)
+        need = remaining
+        if not need:
+            break
+    # ② 街景兜底（数据源都拿不到的）
+    if need:
+        for k, r in enumerate(need, 1):
+            rid, addr = r["id"], (r.get("address") or "").strip()
+            if not addr:
+                continue
+            try:
+                paths = streetview.grab_streetview_as_photo(addr, f"r{rid}") or []
+            except Exception:
+                paths = []
+            if paths:
+                store.update_record(rid, screenshots=[s for s in (r.get("screenshots") or []) if s] + paths)
+                r["screenshots"] = (r.get("screenshots") or []) + paths
+                print(f"  [{k}/{len(need)}] #{rid} ✓ Google 街景充当展示图")
+            else:
+                print(f"  [{k}/{len(need)}] #{rid} ✗ 数据源与街景均不可得")
+    try:
+        browser.close_current()
+    except Exception:
+        pass
+
+
 def export_records(records: list, sheet_name: str = "核查通过记录",
                    out_path: str = "") -> str:
     """records：store.list_records() 过滤后的列表（顺序按导出先后）。返回 xlsx 路径。"""
     wb = Workbook()
     ws = wb.active
     ws.title = (sheet_name or "核查记录")[:31]  # Excel sheet 名上限 31 字符
+
+    # 导出前兜底：无房源照片的记录当场补图（数据源原图 → 街景），不能出现「无照片」
+    try:
+        _ensure_display_photos(records)
+    except Exception as e:
+        print(f"[导出兜底] 异常（继续导出已有图片）：{type(e).__name__}: {e}")
 
     header_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
     header_fill = PatternFill("solid", start_color="0B6B4F")
