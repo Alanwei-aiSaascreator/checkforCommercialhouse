@@ -244,11 +244,45 @@ def _con() -> sqlite3.Connection:
     return con
 
 
+_SEQ_COL = {"通过": "seq_pass", "不通过": "seq_fail", "待人工": "seq_manual"}
+
+
+def _renumber_list(con: sqlite3.Connection, conclusion: str) -> None:
+    """把某结论列表内的固定显示 ID 重排为连续 1..N（调用方须持锁且在事务内）。"""
+    col = _SEQ_COL.get(conclusion)
+    if not col:
+        return
+    con.execute(f"UPDATE records SET {col}=NULL WHERE conclusion!=?", (conclusion,))
+    rows = con.execute(
+        f"SELECT id FROM records WHERE conclusion=? ORDER BY id", (conclusion,)
+    ).fetchall()
+    for new, row in enumerate(rows, 1):
+        con.execute(f"UPDATE records SET {col}=? WHERE id=?", (new, row["id"]))
+
+
+def _assign_list_seq(con: sqlite3.Connection, record_id: int, conclusion: str) -> None:
+    """把一条记录编入某结论列表：取该列表当前最大固定ID+1（新增记录用）。"""
+    col = _SEQ_COL.get(conclusion)
+    if not col:
+        return
+    con.execute(f"UPDATE records SET {col}=NULL WHERE id=?", (record_id,))
+    mx = con.execute(f"SELECT MAX({col}) FROM records WHERE conclusion=?",
+                     (conclusion,)).fetchone()[0] or 0
+    con.execute(f"UPDATE records SET {col}=? WHERE id=?", (mx + 1, record_id))
+
+
 def _migrate(con: sqlite3.Connection) -> None:
     """轻量迁移：只加列，不动既有数据（线上 app.db 已存在，不能靠建表语句）。"""
     cols = {r["name"] for r in con.execute("PRAGMA table_info(records)")}
     if "source" not in cols:
         con.execute("ALTER TABLE records ADD COLUMN source TEXT DEFAULT ''")
+    # 三套独立显示 ID（通过/不通过/待人工各自从1编号、删除递补、平时固定不漂移）
+    for col in _SEQ_COL.values():
+        if col not in cols:
+            con.execute(f"ALTER TABLE records ADD COLUMN {col} INTEGER")
+    con.execute("UPDATE records SET seq_pass=NULL, seq_fail=NULL, seq_manual=NULL")
+    for conclusion in _SEQ_COL:
+        _renumber_list(con, conclusion)
     # 清理历史残留：结论是"待人工"但没有任何证据（无备注、无截图、非流水线记录）
     # 的行——多为任务中断/异常时留下的半成品，人工无从看起，统一改为不通过。
     # 流水线记录有 source 标记且转人工时必带 notes，不会被误伤。
@@ -326,13 +360,18 @@ def insert_record(d: dict) -> int:
                     d.get("area", ""), d.get("source", ""), conclusion,
                 ),
             )
+            new_id = int(cur.lastrowid)
+            # 新记录入列即分配所属列表的固定显示 ID（末尾号+1）
+            _assign_list_seq(con, new_id, conclusion)
             con.commit()
-            return int(cur.lastrowid)
+            return new_id
         finally:
             con.close()
 
 
 def update_record(record_id: int, **fields) -> None:
+    old = get_record(record_id)
+    old_conclusion = (old or {}).get("conclusion") or ""
     cols, vals = [], []
     for k, v in fields.items():
         if k not in _UPDATABLE:
@@ -354,6 +393,18 @@ def update_record(record_id: int, **fields) -> None:
             con.commit()
         finally:
             con.close()
+    # 结论变化时维护三套固定 ID：新列表分配末尾号，旧列表重排递补
+    new_conclusion = str(fields.get("conclusion") or "")
+    if new_conclusion and new_conclusion != old_conclusion and new_conclusion in _SEQ_COL:
+        with _lock:
+            con = _con()
+            try:
+                _assign_list_seq(con, record_id, new_conclusion)
+                if old_conclusion in _SEQ_COL:
+                    _renumber_list(con, old_conclusion)
+                con.commit()
+            finally:
+                con.close()
 
 
 def set_record_display_address(record_id: int, address: str) -> None:
@@ -423,8 +474,9 @@ def list_records(conclusion: str = "", keyword: str = "",
     source 按步骤1 数据源过滤（loopnet / crexi，两条线分开查看）；
     date 为 YYYY-MM-DD，只返回当天创建的记录（按日期导出用）。
 
-    返回的每条记录带 seq：在该结论列表里的显示序号（时间正序，从 1 开始）。
-    通过/不通过/待人工各自独立编号，删除后自动递补——这是给用户看的「记录ID」。
+    返回的每条记录带 seq：所属结论列表的固定显示 ID（存库，1..N 连续）。
+    通过/不通过/待人工各自独立编号；删除时该列表重排递补；平时切筛选/刷新不漂移。
+    "全部结论"视图用物理 id 在全部记录中的时间正序序号（仅展示用，不用于选择）。
     """
     sql, args = "SELECT * FROM records", []
     conds = []
@@ -448,10 +500,15 @@ def list_records(conclusion: str = "", keyword: str = "",
     try:
         rows = con.execute(sql + " ORDER BY id DESC", args).fetchall()
         out = [_row_to_dict(r) for r in rows]
-        # seq 按时间正序编号（id 升序 = created_at 正序）；同一结论列表内独立计数
-        n = len(out)
-        for i, d in enumerate(out):
-            d["seq"] = n - i
+        if conclusion:
+            # 有明确结论范围：直接用存库的固定显示 ID
+            for d in out:
+                d["seq"] = d.get(_SEQ_COL.get(conclusion, "")) or d["id"]
+        else:
+            # 全部记录视图：物理 id 时间正序序号（仅展示）
+            n = len(out)
+            for i, d in enumerate(out):
+                d["seq"] = n - i
         return out
     finally:
         con.close()
@@ -482,21 +539,25 @@ def record_dates(source: str = "", keyword: str = "") -> list[dict]:
 def resolve_record_ids(seq_expr: str, conclusion: str = "") -> list[int]:
     """把用户输入的显示 ID 表达式解析成物理主键 id 列表。
 
-    显示 ID = 该结论列表内的时间正序序号（通过/不通过/待人工各自独立、
-    删除后自动递补），与物理主键 id 完全无关——这是三套独立的 ID 系统。
-    conclusion 为空时在「全部记录」范围内编号（即按时间正序 1..N）。
+    显示 ID 是存库的固定编号：通过/不通过/待人工三套独立（seq_pass/seq_fail/
+    seq_manual），删除才递补、平时不漂移。conclusion 为空时按"全部记录"的
+    时间正序序号解析（仅兼容旧行为，前端固定传 conclusion）。
     """
     seqs = parse_id_expression(seq_expr)
     if not seqs:
         return []
     con = _con()
     try:
-        if conclusion:
-            rows = con.execute("SELECT id FROM records WHERE conclusion=? ORDER BY id",
-                               (conclusion,)).fetchall()
+        col = _SEQ_COL.get(conclusion)
+        if col:
+            marks = ",".join("?" * len(seqs))
+            rows = con.execute(
+                f"SELECT id, {col} AS s FROM records WHERE conclusion=?"
+                f" AND {col} IN ({marks})", (conclusion, *seqs)).fetchall()
+            id_by_seq = {r["s"]: r["id"] for r in rows}
         else:
             rows = con.execute("SELECT id FROM records ORDER BY id").fetchall()
-        id_by_seq = {i: r["id"] for i, r in enumerate(rows, 1)}
+            id_by_seq = {i: r["id"] for i, r in enumerate(rows, 1)}
         return [id_by_seq[s] for s in seqs if s in id_by_seq]
     finally:
         con.close()
@@ -537,10 +598,16 @@ def delete_records(ids: list) -> int:
     with _lock:
         con = _con()
         try:
+            # 先记住被删记录所属的结论列表，删完后各自重排递补
+            affected = [r[0] for r in con.execute(
+                f"SELECT DISTINCT conclusion FROM records WHERE id IN ({marks})",
+                ids).fetchall()]
             cur = con.execute(f"DELETE FROM records WHERE id IN ({marks})", ids)
             deleted = cur.rowcount
             if deleted:
                 _compact_record_ids(con)
+                for conclusion in affected:
+                    _renumber_list(con, conclusion)
             con.commit()
             return deleted
         finally:

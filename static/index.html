@@ -853,8 +853,8 @@ $("#exportBtn").onclick = () => {
 };
 /* 单条导出：只把这一条记录导成 Excel */
 function exportOne(id, conclusion) {
-  window.open("/api/export?ids=" + id
-              + (conclusion ? "&id_scope=" + encodeURIComponent(conclusion) : ""), "_blank");
+  /* 行内导出传的是物理主键 id，必须标 by=physical，避免被当成显示ID再翻译一次 */
+  window.open("/api/export?ids=" + id + "&by=physical", "_blank");
 }
 
 /* 记录勾选状态：普通复选框 + 「按ID选中」解析出来的隐藏 ID 集合 */
@@ -1133,7 +1133,7 @@ async function loadRecords(reset = true) {
       <td><span class="${badge}">${esc(r.conclusion)}</span>${r.reviewed ? `<div class="review-tag">已人工复核</div>` : ""}${r.notes ? `<details class="record-details"><summary>查看备注</summary><div>${esc(r.notes)}</div></details>` : ""}</td>
       <td>${shots}<button class="btn sm gray" style="margin-top:5px" onclick="openReview(${r.id})">查看对比图片</button>${r.conclusion === "待人工" ? `<button class="btn sm" style="margin-top:5px" onclick="openReview(${r.id})">人工复核</button>` : ""}${r.conclusion === "通过" && !(r.step3 && r.step4) ? `<button class="btn sm" style="margin-top:5px" onclick="startRecheck34(${r.id})">进入步骤3/4</button>` : ""}</td>
       <td style="white-space:nowrap">
-        <button class="btn sm gray" onclick="exportOne(${r.id}, '${(r.conclusion || "").replace(/'/g, "")}')">导出</button>
+        <button class="btn sm gray" onclick="exportOne(${r.id})">导出</button>
         <button class="btn sm gray" style="margin-top:4px" onclick="openRecModal(${r.id})">编辑</button>
         <button class="btn sm red" style="margin-top:4px" onclick="deleteRecord(${r.id}, ${JSON.stringify(r.address).replace(/"/g, "&quot;")})">删除</button>
       </td></tr>`;
