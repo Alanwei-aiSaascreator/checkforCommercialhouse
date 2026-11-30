@@ -1,6 +1,7 @@
 """步骤3：Google Maps 街景 + DeepSeek 视觉模型对比建筑外观（全自动）。"""
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -388,6 +389,39 @@ def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
 grab_listing_photos = _grab_listing_photos
 
 
+def grab_streetview_as_photo(address: str, tag: str) -> list:
+    """为没有房源照片的记录生成展示图：Google 街景正对建筑一张，
+    裁掉 UI 后按 `_photo` 命名落盘（展示通道按文件名归类，自动进
+    Excel「房源照片」列与记录页缩略图）。
+
+    用户要求（2026-11-30）：CBRE 等源抓不到数据源原图时，展示图用
+    Google Maps 街景，不能留空。仅作展示，不参与 AI 外观比对。"""
+    from pathlib import Path as _Path
+    q = _strip_unit(address)
+    coords = _geocode(q)
+    if not coords:
+        return []
+    page = new_page()
+    try:
+        shots = _capture_street_views(page, coords, tag, max_views=1)
+    except Exception:
+        shots = []
+    finally:
+        safe_close(page)
+    out = []
+    for i, s in enumerate(shots):
+        if not s or not os.path.exists(s):
+            continue
+        suffix = _Path(s).suffix or ".png"
+        p = _Path(config.SHOTS_DIR) / f"{tag}_photo_sv{i}{suffix}"
+        try:
+            _Path(s).rename(p)
+            out.append(str(p))
+        except Exception:
+            out.append(s)
+    return out
+
+
 def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
                       photos: list = None) -> dict:
     """打开 Google Maps 多朝向截取街景，抓房源照片，交给 DeepSeek 分级对比。
@@ -438,11 +472,24 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
                 "message": "街景未完成渲染或截图全黑，已跳过本次外观判定", "detail": {},
                 "photos": photos}
     if not photos:
-        # 全自动模式：无照片可比对时跳过外观环节（街景图已留档），不卡流程
+        # 全自动模式：无照片可比对时跳过外观环节（街景图已留档），不卡流程。
+        # 但展示图不能没有（用户要求：CBRE 等抓不到数据源原图的记录，
+        # 用 Google 街景充当展示照片）——已有街景图改名成 _photo 挂展示通道。
+        display = []
+        for i, s in enumerate(street_shots[:1]):
+            if s and os.path.exists(s):
+                from pathlib import Path as _Path
+                suffix = _Path(s).suffix or ".png"
+                p = _Path(config.SHOTS_DIR) / f"{tag}_photo_sv{i}{suffix}"
+                try:
+                    _Path(s).rename(p)
+                    display.append(str(p))
+                except Exception:
+                    display.append(s)
         return {"status": "pass", "screenshot": street_shots[0],
                 "extra_shots": street_shots[1:],
                 "message": "未抓到房源照片，跳过外观比对（街景图已留档可追溯）", "detail": {},
-                "photos": []}
+                "photos": display}
 
     try:
         result = deepseek_client.compare_images(street_shots, photos[:3])

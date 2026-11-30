@@ -132,10 +132,13 @@ def main() -> int:
         print(f"  #{rid} ✓ 挂载 {len(files)} 张（磁盘既有文件）")
     print(f"A) 完成：挂载 {fixed_a} 条。")
 
-    # B) 补抓：主配置（LoopNet/Crexi 登录态）→ feeds 配置（免登录源）依次试
+    # B) 补抓：主配置（LoopNet/Crexi 登录态）→ feeds 配置（免登录源）依次试；
+    # 都拿不到时用 Google 街景充当展示照片（用户要求：不能没有图，CBRE 等源适用）
     ok = fail = 0
     for rid, url in targets_b:
         tag = f"r{rid}"
+        addr_row = db.execute("SELECT address FROM records WHERE id=?", (rid,)).fetchone()
+        addr = addr_row["address"] if addr_row else ""
         paths: list = []
         for ns in ("", "chrome_profile_feeds"):
             try:
@@ -147,15 +150,23 @@ def main() -> int:
             if paths:
                 break
             time.sleep(1)
+        if not paths and addr:
+            # 街景兜底：正对建筑拍一张，按 _photo 命名进展示通道
+            try:
+                paths = streetview.grab_streetview_as_photo(addr, tag) or []
+                if paths:
+                    print(f"  #{rid} ✓ 数据源无图，已用 Google 街景充当展示照片")
+            except Exception as e:
+                print(f"  #{rid} 街景兜底异常: {e}")
         if paths:
             shots = _load_shots(db, rid)
             shots += [p for p in paths if p not in shots]
             _save_shots(db, rid, shots)
             ok += 1
-            print(f"  #{rid} ✓ 补抓 {len(paths)} 张")
+            print(f"  #{rid} ✓ 获得 {len(paths)} 张")
         else:
             fail += 1
-            print(f"  #{rid} ✗ 源站无可下载照片（无图/整站封锁），保留占位")
+            print(f"  #{rid} ✗ 数据源与街景均不可得，保留占位")
     try:
         browser.close_current()
     except Exception:
