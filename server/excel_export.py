@@ -108,7 +108,8 @@ def _embed(ws, col_idx: int, row_idx: int, img_path: str, offset_col: int = 0):
             ws.cell(row=row_idx, column=col_idx, value="截图加载失败")
 
 
-_BACKFILL_STATE = {"running": False, "done": 0, "total": 0, "stop": False}
+_BACKFILL_STATE = {"running": False, "done": 0, "total": 0, "stop": False,
+                   "mode": "", "ok": 0}
 
 
 def backfill_status() -> dict:
@@ -116,71 +117,114 @@ def backfill_status() -> dict:
     return dict(_BACKFILL_STATE)
 
 
-def _backfill_worker(records: list) -> None:
-    """后台线程：逐条补展示图并永久写回记录。导出本身不再等它。"""
+def _backfill_write_back(rid: int, paths: list) -> None:
+    """把补到的图并进记录 screenshots（重新读库合并，避免覆盖并发写入）。"""
+    cur = store.get_record(rid) or {}
+    shots = [s for s in (cur.get("screenshots") or []) if s]
+    shots += [p for p in paths if p and p not in shots]
+    store.update_record(rid, screenshots=shots)
+
+
+def _backfill_one(r: dict, mode: str) -> list:
+    """按 mode 抓一条记录的展示图：source=数据源原图，streetview=街景兜底。"""
     from .steps import streetview
 
-    try:
-        need = []
-        for r in records:
-            shots = r.get("screenshots") or []
-            if not any("photo" in Path(p or "").name.lower() for p in shots):
-                if (r.get("address") or "").strip() or (r.get("listing_url") or "").strip():
-                    need.append(r)
-        _BACKFILL_STATE["total"] = len(need)
-        if not need:
-            return
-        total = len(need)
-        print(f"[导出兜底] {total} 条记录无房源照片，后台补图开始（数据源原图 → 街景兜底）...")
-        for ns in ("", "chrome_profile_feeds"):
-            browser.set_worker_ns(ns)
-            remaining = []
-            for k, r in enumerate(need, 1):
-                if _BACKFILL_STATE["stop"]:
-                    return
-                rid, url = r["id"], r.get("listing_url") or ""
-                tag = f"r{rid}"
-                paths = []
-                if url:
-                    try:
-                        paths = streetview.grab_listing_photos(url, tag=tag) or []
-                    except Exception:
-                        paths = []
-                if paths:
-                    store.update_record(rid, screenshots=[s for s in (r.get("screenshots") or []) if s] + paths)
-                    r["screenshots"] = (r.get("screenshots") or []) + paths
-                    print(f"  [{k}/{total}] #{rid} ✓ 数据源原图 {len(paths)} 张")
-                else:
-                    remaining.append(r)
-                _BACKFILL_STATE["done"] = k
-            need = remaining
-            if not need:
-                break
-        # ② 街景兜底（数据源都拿不到的）
-        for k, r in enumerate(need, 1):
-            if _BACKFILL_STATE["stop"]:
-                return
-            rid, addr = r["id"], (r.get("address") or "").strip()
-            if not addr:
-                _BACKFILL_STATE["done"] += 1
-                continue
-            try:
-                paths = streetview.grab_streetview_as_photo(addr, f"r{rid}") or []
-            except Exception:
-                paths = []
-            if paths:
-                store.update_record(rid, screenshots=[s for s in (r.get("screenshots") or []) if s] + paths)
-                r["screenshots"] = (r.get("screenshots") or []) + paths
-                print(f"  [街景 {k}/{len(need)}] #{rid} ✓ Google 街景充当展示图")
-            else:
-                print(f"  [街景 {k}/{len(need)}] #{rid} ✗ 数据源与街景均不可得")
-            _BACKFILL_STATE["done"] += 1
-    finally:
+    rid = r["id"]
+    tag = f"r{rid}"
+    if mode == "source":
+        url = (r.get("listing_url") or "").strip()
+        if not url:
+            return []
         try:
-            browser.close_current()
+            return streetview.grab_listing_photos(url, tag=tag) or []
         except Exception:
-            pass
-        print(f"[导出兜底] 后台补图结束（本轮完成 {_BACKFILL_STATE['done']}"
+            return []
+    addr = (r.get("address") or "").strip()
+    if not addr:
+        return []
+    try:
+        return streetview.grab_streetview_as_photo(addr, tag) or []
+    except Exception:
+        return []
+
+
+def _backfill_parallel(records: list) -> None:
+    """并行版后台补图：多个工人线程各持独立 Chrome 配置目录同时抓，
+    数据源原图失败当场转街景兜底，全部永久写回数据库。"""
+    import queue as _queue
+    import threading
+
+    need = []
+    for r in records:
+        shots = r.get("screenshots") or []
+        if not any("photo" in Path(p or "").name.lower() for p in shots):
+            if (r.get("address") or "").strip() or (r.get("listing_url") or "").strip():
+                need.append(r)
+    _BACKFILL_STATE["total"] = len(need)
+    if not need:
+        return
+
+    total = len(need)
+    n_workers = 2
+    q = _queue.Queue()
+    for r in need:
+        q.put(r)
+    lock = threading.Lock()
+    print(f"[导出兜底] {total} 条记录无房源照片，后台并行补图开始"
+          f"（{n_workers} 线程，数据源原图 → 街景兜底）...")
+
+    def source_worker(wid: int) -> None:
+        ns = f"_w{wid + 1}"   # _w2/_w3…独立配置目录，绝不与主配置或彼此冲突
+        browser.set_worker_ns(ns)
+        try:
+            while not _BACKFILL_STATE["stop"]:
+                try:
+                    r = q.get_nowait()
+                except _queue.Empty:
+                    return
+                rid = r["id"]
+                paths = _backfill_one(r, "source")
+                if paths:
+                    _backfill_write_back(rid, paths)
+                    with lock:
+                        _BACKFILL_STATE["ok"] += 1
+                        _BACKFILL_STATE["done"] += 1
+                    print(f"  [原图{wid}] #{rid} ✓ 数据源原图 {len(paths)} 张"
+                          f"（{_BACKFILL_STATE['done']}/{total}）")
+                else:
+                    # 数据源拿不到，当场转街景兜底（不再排第二轮）
+                    sv = _backfill_one(r, "streetview")
+                    with lock:
+                        done = _BACKFILL_STATE["done"] = _BACKFILL_STATE["done"] + 1
+                        if sv:
+                            _BACKFILL_STATE["ok"] += 1
+                    if sv:
+                        _backfill_write_back(rid, sv)
+                        print(f"  [原图{wid}] #{rid} ✓ Google 街景充当展示图（{done}/{total}）")
+                    else:
+                        print(f"  [原图{wid}] #{rid} ✗ 数据源与街景均不可得（{done}/{total}）")
+                q.task_done()
+        finally:
+            try:
+                browser.close_current()   # 只关本线程自己的 Chrome
+            except Exception:
+                pass
+
+    threads = [threading.Thread(target=source_worker, args=(i,),
+                                daemon=True, name=f"photo-backfill-w{i}")
+               for i in range(n_workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
+def _backfill_worker(records: list) -> None:
+    """后台线程入口：并行补图并永久写回记录。导出本身不再等它。"""
+    try:
+        _backfill_parallel(records)
+    finally:
+        print(f"[导出兜底] 后台补图结束（本轮成功 {_BACKFILL_STATE['ok']}"
               f"/{_BACKFILL_STATE['total']}），下次导出直接用现成图。")
         _BACKFILL_STATE["running"] = False
 
@@ -190,7 +234,8 @@ def start_photo_backfill_async(records: list) -> bool:
     import threading
     if _BACKFILL_STATE["running"]:
         return False
-    _BACKFILL_STATE.update(running=True, done=0, total=0, stop=False)
+    _BACKFILL_STATE.update(running=True, done=0, total=0, stop=False,
+                           mode="parallel", ok=0)
     threading.Thread(target=_backfill_worker, args=(records,),
                      daemon=True, name="photo-backfill").start()
     return True
