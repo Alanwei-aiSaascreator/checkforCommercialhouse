@@ -421,7 +421,11 @@ def list_records(conclusion: str = "", keyword: str = "",
                  source: str = "", date: str = "") -> list[dict]:
     """核查记录列表（倒序）。conclusion 精确过滤；keyword 模糊匹配地址/中介/电话/邮箱/网址；
     source 按步骤1 数据源过滤（loopnet / crexi，两条线分开查看）；
-    date 为 YYYY-MM-DD，只返回当天创建的记录（按日期导出用）。"""
+    date 为 YYYY-MM-DD，只返回当天创建的记录（按日期导出用）。
+
+    返回的每条记录带 seq：在该结论列表里的显示序号（时间正序，从 1 开始）。
+    通过/不通过/待人工各自独立编号，删除后自动递补——这是给用户看的「记录ID」。
+    """
     sql, args = "SELECT * FROM records", []
     conds = []
     if conclusion:
@@ -443,7 +447,12 @@ def list_records(conclusion: str = "", keyword: str = "",
     con = _con()
     try:
         rows = con.execute(sql + " ORDER BY id DESC", args).fetchall()
-        return [_row_to_dict(r) for r in rows]
+        out = [_row_to_dict(r) for r in rows]
+        # seq 按时间正序编号（id 升序 = created_at 正序）；同一结论列表内独立计数
+        n = len(out)
+        for i, d in enumerate(out):
+            d["seq"] = n - i
+        return out
     finally:
         con.close()
 
@@ -466,6 +475,29 @@ def record_dates(source: str = "", keyword: str = "") -> list[dict]:
             "SELECT substr(created_at,1,10) AS date, COUNT(*) AS n"
             " FROM records" + where + " GROUP BY date ORDER BY date DESC", args).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def resolve_record_ids(seq_expr: str, conclusion: str = "") -> list[int]:
+    """把用户输入的显示 ID 表达式解析成物理主键 id 列表。
+
+    显示 ID = 该结论列表内的时间正序序号（通过/不通过/待人工各自独立、
+    删除后自动递补），与物理主键 id 完全无关——这是三套独立的 ID 系统。
+    conclusion 为空时在「全部记录」范围内编号（即按时间正序 1..N）。
+    """
+    seqs = parse_id_expression(seq_expr)
+    if not seqs:
+        return []
+    con = _con()
+    try:
+        if conclusion:
+            rows = con.execute("SELECT id FROM records WHERE conclusion=? ORDER BY id",
+                               (conclusion,)).fetchall()
+        else:
+            rows = con.execute("SELECT id FROM records ORDER BY id").fetchall()
+        id_by_seq = {i: r["id"] for i, r in enumerate(rows, 1)}
+        return [id_by_seq[s] for s in seqs if s in id_by_seq]
     finally:
         con.close()
 
