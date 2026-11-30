@@ -5,6 +5,7 @@
   smarty截图/房源照片/查重截图 直接内嵌图片（样例为 WPS DISPIMG，程序导出用 openpyxl 原生图片）。
   截图文件按文件名归类：*smarty* / *photo*（数据源房源照片，不用 Google 街景图） / *opencorp*。
 """
+import os
 import time
 from pathlib import Path
 
@@ -125,6 +126,18 @@ def _backfill_write_back(rid: int, paths: list) -> None:
     store.update_record(rid, screenshots=shots)
 
 
+def _bprint(msg: str) -> None:
+    """后台线程安全打印：GBK 等控制台下 ✓/✗ 可能触发 UnicodeEncodeError
+    直接打断补图线程（表现为「提示结束了一堆没补」），这里兜底转义。"""
+    try:
+        print(msg, flush=True)
+    except Exception:
+        try:
+            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:
+            pass
+
+
 def _backfill_one(r: dict, mode: str) -> list:
     """按 mode 抓一条记录的展示图：source=数据源原图，streetview=街景兜底。"""
     from .steps import streetview
@@ -149,10 +162,15 @@ def _backfill_one(r: dict, mode: str) -> list:
 
 
 def _backfill_parallel(records: list) -> None:
-    """并行版后台补图：多个工人线程各持独立 Chrome 配置目录同时抓，
-    数据源原图失败当场转街景兜底，全部永久写回数据库。"""
+    """并行后台补图（2026-11-30 用户指正：核查步骤3早已抓过街景截图，
+    文件就在 data/screenshots——先直接复用磁盘现成图（零浏览器秒级），
+    磁盘真没有的才开浏览器抓 Google 街景当展示图；多工人并行）。"""
     import queue as _queue
+    import re as _re
+    import shutil
     import threading
+
+    from . import config
 
     need = []
     for r in records:
@@ -165,16 +183,64 @@ def _backfill_parallel(records: list) -> None:
         return
 
     total = len(need)
-    n_workers = 2
-    q = _queue.Queue()
+
+    # ---- 第 0 步：挂磁盘现成街景图（核查步骤3的 r{id}_maps_*/_streetview_*），零浏览器 ----
+    shots_dir = Path(config.SHOTS_DIR)
+    sv_re = _re.compile(r"^(r\d+)_(?:maps|streetview)(?:_\d+)?\.(?:png|jpe?g|webp)$", _re.I)
+    by_tag: dict = {}
+    try:
+        names = sorted(os.listdir(shots_dir))
+    except OSError:
+        names = []
+    for f in names:
+        m = sv_re.match(f)
+        if m:
+            by_tag.setdefault(m.group(1).lower(), []).append(f)
+
+    remaining = []
+    mounted = 0
     for r in need:
+        rid = r["id"]
+        files = by_tag.get(f"r{rid}") or []
+        if not files:
+            remaining.append(r)
+            continue
+        # 取最后两张（时间戳命名，越后越新；正对建筑的朝向通常在后面）
+        picked = files[-2:]
+        new_paths = []
+        for i, f in enumerate(picked):
+            dst = shots_dir / f"r{rid}_photo_sv_imp{i}{Path(f).suffix or '.png'}"
+            try:
+                shutil.copyfile(shots_dir / f, dst)
+                new_paths.append(str(dst))
+            except OSError:
+                pass
+        if new_paths:
+            _backfill_write_back(rid, new_paths)
+            _BACKFILL_STATE["done"] += 1
+            _BACKFILL_STATE["ok"] += 1
+            mounted += 1
+            _bprint(f"  [复用] #{rid} ✓ 挂载核查时已有街景图 {len(new_paths)} 张"
+                    f"（{_BACKFILL_STATE['done']}/{total}）")
+        else:
+            remaining.append(r)
+    if mounted:
+        _bprint(f"[导出兜底] 复用磁盘现成街景图完成：{mounted} 条（"
+                f"{len(remaining)} 条磁盘无图需现抓）。")
+
+    if not remaining:
+        return
+
+    n_workers = 3
+    q = _queue.Queue()
+    for r in remaining:
         q.put(r)
     lock = threading.Lock()
-    print(f"[导出兜底] {total} 条记录无房源照片，后台并行补图开始"
-          f"（{n_workers} 线程，数据源原图 → 街景兜底）...")
+    _bprint(f"[导出兜底] {len(remaining)} 条记录磁盘无现成街景，后台并行补抓开始"
+            f"（{n_workers} 线程直出 Google 街景）...")
 
-    def source_worker(wid: int) -> None:
-        ns = f"_w{wid + 1}"   # _w2/_w3…独立配置目录，绝不与主配置或彼此冲突
+    def worker(wid: int) -> None:
+        ns = f"_w{wid + 1}"   # _w2/_w3/_w4 独立配置目录，绝不与主配置或彼此冲突
         browser.set_worker_ns(ns)
         try:
             while not _BACKFILL_STATE["stop"]:
@@ -183,26 +249,24 @@ def _backfill_parallel(records: list) -> None:
                 except _queue.Empty:
                     return
                 rid = r["id"]
-                paths = _backfill_one(r, "source")
-                if paths:
-                    _backfill_write_back(rid, paths)
-                    with lock:
-                        _BACKFILL_STATE["ok"] += 1
-                        _BACKFILL_STATE["done"] += 1
-                    print(f"  [原图{wid}] #{rid} ✓ 数据源原图 {len(paths)} 张"
-                          f"（{_BACKFILL_STATE['done']}/{total}）")
-                else:
-                    # 数据源拿不到，当场转街景兜底（不再排第二轮）
+                try:
                     sv = _backfill_one(r, "streetview")
-                    with lock:
-                        done = _BACKFILL_STATE["done"] = _BACKFILL_STATE["done"] + 1
-                        if sv:
-                            _BACKFILL_STATE["ok"] += 1
-                    if sv:
+                except Exception:
+                    sv = []
+                if sv:
+                    try:
                         _backfill_write_back(rid, sv)
-                        print(f"  [原图{wid}] #{rid} ✓ Google 街景充当展示图（{done}/{total}）")
-                    else:
-                        print(f"  [原图{wid}] #{rid} ✗ 数据源与街景均不可得（{done}/{total}）")
+                    except Exception:
+                        pass
+                with lock:
+                    _BACKFILL_STATE["done"] += 1
+                    if sv:
+                        _BACKFILL_STATE["ok"] += 1
+                    done, ok = _BACKFILL_STATE["done"], _BACKFILL_STATE["ok"]
+                if sv:
+                    _bprint(f"  [街景{wid}] #{rid} ✓ Google 街景充当展示图（成功{ok}/已办{done}/{total}）")
+                else:
+                    _bprint(f"  [街景{wid}] #{rid} ✗ 街景不可得（已办{done}/{total}）")
                 q.task_done()
         finally:
             try:
@@ -210,7 +274,7 @@ def _backfill_parallel(records: list) -> None:
             except Exception:
                 pass
 
-    threads = [threading.Thread(target=source_worker, args=(i,),
+    threads = [threading.Thread(target=worker, args=(i,),
                                 daemon=True, name=f"photo-backfill-w{i}")
                for i in range(n_workers)]
     for t in threads:
@@ -235,7 +299,7 @@ def start_photo_backfill_async(records: list) -> bool:
     if _BACKFILL_STATE["running"]:
         return False
     _BACKFILL_STATE.update(running=True, done=0, total=0, stop=False,
-                           mode="parallel", ok=0)
+                           mode="streetview-parallel", ok=0)
     threading.Thread(target=_backfill_worker, args=(records,),
                      daemon=True, name="photo-backfill").start()
     return True
