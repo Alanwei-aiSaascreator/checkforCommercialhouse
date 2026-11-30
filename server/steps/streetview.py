@@ -424,21 +424,25 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
         except Exception:
             err_shot = ""
         return {"status": "suspect", "screenshot": err_shot, "extra_shots": [],
-                "message": f"Google Maps 访问失败: {e}", "detail": {}}
+                "message": f"Google Maps 访问失败: {e}", "detail": {}, "photos": photos}
     finally:
         safe_close(page)
 
     # 抓房源照片（全自动对比的输入之一），沿用记录级 tag 保证文件名唯一；
-    # pipeline 预筛已抓过则直接复用
-    photos = photos if photos is not None else _grab_listing_photos(listing_url, tag)
+    # pipeline 预筛已抓过则直接复用；预筛没抓到（cityfeet 等源常空）时这里补抓，
+    # 并随结果返回给 pipeline 挂进记录（用户要求：展示一律用数据源房源照片）
+    if not photos and listing_url:
+        photos = _grab_listing_photos(listing_url, tag)
     if not street_shots:
         return {"status": "suspect", "screenshot": "", "extra_shots": [],
-                "message": "街景未完成渲染或截图全黑，已跳过本次外观判定", "detail": {}}
+                "message": "街景未完成渲染或截图全黑，已跳过本次外观判定", "detail": {},
+                "photos": photos}
     if not photos:
         # 全自动模式：无照片可比对时跳过外观环节（街景图已留档），不卡流程
         return {"status": "pass", "screenshot": street_shots[0],
                 "extra_shots": street_shots[1:],
-                "message": "未抓到房源照片，跳过外观比对（街景图已留档可追溯）", "detail": {}}
+                "message": "未抓到房源照片，跳过外观比对（街景图已留档可追溯）", "detail": {},
+                "photos": []}
 
     try:
         result = deepseek_client.compare_images(street_shots, photos[:3])
@@ -459,4 +463,5 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
     if diffs:
         msg += f" | 差异: {diffs[:120]}"
     return {"status": status, "screenshot": street_shots[0],
-            "extra_shots": street_shots[1:], "message": msg, "detail": result}
+            "extra_shots": street_shots[1:], "message": msg, "detail": result,
+            "photos": photos}

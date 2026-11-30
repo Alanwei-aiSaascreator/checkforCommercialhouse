@@ -1106,12 +1106,12 @@ async function loadRecords(reset = true) {
         📅 ${rdate}${rdate === today ? "（今天）" : ""} · ${esc(String((recs.filter(x => (x.created_at || "").slice(0, 10) === rdate)).length))} 条</td></tr>`;
     }
     const badge = r.conclusion === "通过" ? "badge-pass" : r.conclusion === "不通过" ? "badge-fail" : "badge-pending";
-    // 只展示三类：双绿验证卡 / LoopNet 房源图 / 查重截图（街景图入档但不在此展示）
+    // 只展示三类：双绿验证卡 / 数据源房源照片（不用 Google 街景图）/ 查重截图
     const allShots = r.screenshots || [];
     const low = p => String(p).toLowerCase();
     const pick = pred => allShots.find(p => pred(low(p)));
     const shots = [pick(p => p.includes("smarty")),                    // 双绿验证卡
-                   pick(p => p.includes("_photo")),                    // LoopNet 房源图
+                   pick(p => p.includes("_photo")),                    // 数据源房源照片
                    pick(p => p.includes("opencorp"))]                  // 查重截图
                   .filter(Boolean)
                   .map(p => `<img class="thumb" src="${shotUrl(p)}" data-full="${shotUrl(p)}" loading="lazy">`)
@@ -1198,8 +1198,8 @@ async function loadReviewQueue() {
 let reviewingRecord = null;
 function reviewLabel(path) {
   const p = String(path).toLowerCase();
-  if (p.includes("maps") || p.includes("streetview")) return "Google 街景外部视角";
-  if (p.includes("photo")) return "房源照片（可能为室内/侧面/局部）";
+  if (p.includes("photo")) return "数据源房源照片";
+  if (p.includes("maps") || p.includes("streetview")) return "Google 街景外部视角（仅核查过程存档）";
   if (p.includes("smarty")) return "Smarty 地址验证";
   if (p.includes("opencorp")) return "OpenCorporates 查重";
   return "核查截图";

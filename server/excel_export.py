@@ -1,9 +1,9 @@
 """SOP 输出物：核查结果导出 Excel。
 
 格式对齐用户样例（微信文件《（7个预算 2000 一个月）加洲.xlsx》）：
-  列：编码 | 序号 | 地址 | 价格 | 面积 | 中介姓名 | 电话 | 网址 | smarty截图 | 街景截图 | 查重截图 | 邮箱
-  smarty截图/街景截图/查重截图 直接内嵌图片（样例为 WPS DISPIMG，程序导出用 openpyxl 原生图片）。
-  截图文件按文件名归类：*smarty* / *maps|streetview* / *opencorp*。
+  列：编码 | 序号 | 地址 | 价格 | 面积 | 中介姓名 | 电话 | 网址 | smarty截图 | 房源照片 | 查重截图 | 邮箱
+  smarty截图/房源照片/查重截图 直接内嵌图片（样例为 WPS DISPIMG，程序导出用 openpyxl 原生图片）。
+  截图文件按文件名归类：*smarty* / *photo*（数据源房源照片，不用 Google 街景图） / *opencorp*。
 """
 import time
 from pathlib import Path
@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 from . import config
 
 COLUMNS = ["编码", "序号", "地址", "价格", "面积/人数", "中介姓名", "电话",
-           "网址", "smarty截图", "街景截图", "查重截图", "邮箱", "数据源"]
+           "网址", "smarty截图", "房源照片", "查重截图", "邮箱", "数据源"]
 
 # 列宽（字符数；截图列略宽以容纳缩略图）
 _WIDTHS = [8, 6, 42, 10, 9, 16, 15, 40, 16, 16, 16, 26, 12]
@@ -57,33 +57,54 @@ def _source_display(source: str) -> str:
 
 
 def _classify_shots(screenshots: list) -> tuple:
-    """把记录的截图列表归到 smarty / 街景 / 查重 三类（各取第一张）。"""
-    s_shot = sv_shot = oc_shot = ""
+    """把记录的截图归到 smarty / 房源照片 / 查重 三类。
+
+    房源照片列：只取数据源房源照片（文件名含 photo），**绝不用 Google 街景图**
+    （用户明确要求；maps/streetview 文件一律不入此列）。最多 2 张并排。"""
+    s_shot = oc_shot = ""
+    photos: list = []
     for p in screenshots or []:
         low = Path(p).name.lower()
         if "smarty" in low and not s_shot:
             s_shot = p
-        elif ("maps" in low or "streetview" in low) and not sv_shot:
-            sv_shot = p
+        elif "photo" in low and len(photos) < 2:
+            photos.append(p)
         elif "opencorp" in low and not oc_shot:
             oc_shot = p
-    return s_shot, sv_shot, oc_shot
+    return s_shot, photos, oc_shot
 
 
-def _embed(ws, col_idx: int, row_idx: int, img_path: str):
-    """把图片内嵌到 (row_idx, col_idx) 单元格，等比缩放到 _IMG_W 宽。"""
+def _embed(ws, col_idx: int, row_idx: int, img_path: str, offset_col: int = 0):
+    """把图片内嵌到 (row_idx, col_idx+offset_col) 单元格，等比缩放到 _IMG_W 宽。
+    offset_col 用于房源照片多张并排（每张占 2 列宽度的偏移用像素算，不占列）。"""
     if not img_path or not Path(img_path).is_file():
-        ws.cell(row=row_idx, column=col_idx, value="截图缺失" if img_path else "")
+        if offset_col == 0:   # 只有第一格才写提示文字（避免多张时重复写）
+            ws.cell(row=row_idx, column=col_idx,
+                    value="无房源照片" if "photo" in str(img_path).lower() else
+                          ("截图缺失" if img_path else ""))
         return
     try:
         img = XLImage(img_path)
         ratio = min(_IMG_W / img.width, 96 / max(img.height, 1))
         img.width = int(img.width * ratio)
         img.height = int(img.height * ratio)
-        img.anchor = f"{get_column_letter(col_idx)}{row_idx}"
+        # 多张并排：向右偏移 _IMG_W 像素（EMU 换算 1px≈9525EMU）
+        anchor_cell = f"{get_column_letter(col_idx)}{row_idx}"
+        if offset_col:
+            from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, AnchorMarker
+            from openpyxl.utils.units import pixels_to_EMU
+            marker = AnchorMarker(col=col_idx - 1, colOff=pixels_to_EMU(offset_col * _IMG_W + 4),
+                                  row=row_idx - 1, rowOff=0)
+            img.anchor = OneCellAnchor(_from=marker,
+                                       ext=__import__("openpyxl.drawing.xdr", fromlist=["XDRPositiveSize2D"])
+                                       .XDRPositiveSize2D(pixels_to_EMU(img.width),
+                                                          pixels_to_EMU(img.height)))
+        else:
+            img.anchor = anchor_cell
         ws.add_image(img)
     except Exception:
-        ws.cell(row=row_idx, column=col_idx, value="截图加载失败")
+        if offset_col == 0:
+            ws.cell(row=row_idx, column=col_idx, value="截图加载失败")
 
 
 def export_records(records: list, sheet_name: str = "核查通过记录",
@@ -112,7 +133,7 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
 
     for i, r in enumerate(records, 1):
         row = i + 1
-        s_shot, sv_shot, oc_shot = _classify_shots(r.get("screenshots"))
+        s_shot, photos, oc_shot = _classify_shots(r.get("screenshots"))
         values = [
             "",                      # 编码（内部编码，留空由人工补）
             i,                       # 序号
@@ -132,7 +153,13 @@ def export_records(records: list, sheet_name: str = "核查通过记录",
             cell.border = thin
             cell.alignment = left if c in (3, 8, 12) else center
         _embed(ws, 9, row, s_shot)
-        _embed(ws, 10, row, sv_shot)
+        # 房源照片列（第 10 列）：数据源房源照片最多 2 张并排，无则写「无房源照片」
+        if photos:
+            for k, ph in enumerate(photos):
+                _embed(ws, 10, row, ph, offset_col=k)
+        else:
+            _embed(ws, 10, row, "")
+            ws.cell(row=row, column=10, value="无房源照片")
         _embed(ws, 11, row, oc_shot)
         ws.row_dimensions[row].height = _ROW_H * 0.75
 

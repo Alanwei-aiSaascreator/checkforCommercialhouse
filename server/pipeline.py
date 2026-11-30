@@ -1147,6 +1147,12 @@ class TaskRunner:
 
             shots.append(r3.get("screenshot", ""))
             shots.extend(r3.get("extra_shots") or [])
+            # 街景步骤补抓到的房源照片也挂进记录（用户要求：展示用数据源照片，
+            # 预筛阶段没抓到时由 check_street_view 内部补抓并随结果返回）
+            grabbed = [p for p in (r3.get("photos") or []) if p and p not in shots]
+            if grabbed:
+                shots.extend(grabbed[:3])
+                self.emit(f"  补挂房源照片 {len(grabbed[:3])} 张（数据源原图）")
             self.emit(f"步骤3结果：{r3['message']}", "pass" if r3["status"] == "pass" else ("error" if r3["status"] == "fail" else "warn"))
             store.update_record(record_id, step3=f"{r3['status']}：{r3['message']}", screenshots=[s for s in shots if s])
             if r3["status"] != "pass":
@@ -1436,7 +1442,8 @@ def recheck_steps_34(record_id: int) -> dict:
                 r3 = {"status": "suspect", "screenshot": "", "extra_shots": [],
                       "message": f"街景步骤异常: {type(e).__name__}: {e}"}
             for s in [r3.get("screenshot", ""), *(r3.get("extra_shots") or []),
-                      r4.get("screenshot", "")]:
+                      r4.get("screenshot", ""),
+                      *(r3.get("photos") or [])]:   # 补抓的房源照片一并入档
                 if s and s not in shots:
                     shots.append(s)
             step3 = f"{r3['status']}：{r3['message']}"
