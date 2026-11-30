@@ -22,6 +22,18 @@ foreach ($p in $chromes) {
 }
 Start-Sleep -Seconds 2
 
+# PowerShell 5.1 的 Start-Process 构建环境字典区分大小写：环境里同时存在
+# http_proxy / HTTP_PROXY 这类仅大小写不同的变量时会抛
+# "Item has already been added. Key in dictionary: 'http_proxy'"。
+# 统一只留小写一份，代理语义不变（Python/requests 两者都认）。
+foreach ($name in @('http_proxy','https_proxy','no_proxy','all_proxy')) {
+    $upper = $name.ToUpperInvariant()
+    if ([Environment]::GetEnvironmentVariable($upper) -ne $null -and
+        [Environment]::GetEnvironmentVariable($name) -ne $null) {
+        Remove-Item -Path "Env:$upper" -ErrorAction SilentlyContinue
+    }
+}
+
 $p = Start-Process -FilePath (Join-Path $proj '.venv\Scripts\python.exe') -ArgumentList 'run.py' `
     -WorkingDirectory $proj `
     -RedirectStandardOutput (Join-Path $root '_srv_out.log') `

@@ -252,6 +252,10 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
 
     status = ("pass" if dpv in ("Y", "S") else
               "missing" if dpv == "D" or "N1" in foot.upper() else "fail")
+    # CMRA（私人邮箱）与 verify_address 对齐：dpv_cmra=Y / 脚注 RR·R1 → fail
+    if status == "pass" and (analysis.get("dpv_cmra") == "Y"
+                             or any(k in foot.upper() for k in ("RR", "R1"))):
+        status = "fail"
     if status in ("pass", "missing"):
         store.smarty_cache_put(norm, status, standard)
     return {"status": status, "standard": standard, "cached": False,
@@ -344,6 +348,23 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
         range_note = f"（输入为门牌号区间，已采用 Smarty 门牌号：{components.get('primary_number', '')}）"
 
     if dpv == "Y":
+        # CMRA（Commercial Mail Receiving Agency，商业邮件代收机构/私人邮箱）：
+        # dpv_cmra=Y 表示该地址是 UPS Store 之类的私人邮箱代办点——地址格式本身有效，
+        # 但 Smarty 官网查询时会打红色感叹号（"I Confirmed CMRA; private mailbox data missing"）。
+        # 用户要求：地址格式正确的情况下不允许出现红色感叹号 → CMRA 地址一律判不通过。
+        # （脚注 RR/R1 也是 CMRA 标记，双保险检测）
+        cmra = (analysis.get("dpv_cmra") == "Y"
+                or any(k in footnotes.upper() for k in ("RR", "R1")))
+        if cmra:
+            store.smarty_cache_put(norm, "fail")
+            shot = _result_card(tag, address, ok=False, lines=[
+                ("DPV 送验匹配", True, f"dpv_match = Y（footnotes: {footnotes or '无'}）"),
+                ("CMRA 私人邮箱", False,
+                 "dpv_cmra = Y（该地址是商业邮件代收机构/私人邮箱，Smarty 显示红色感叹号）"),
+            ])
+            return {"status": "fail",
+                    "message": "该地址是 CMRA 私人邮箱（dpv_cmra=Y，Smarty 显示红色感叹号），按 SOP 直接淘汰",
+                    "screenshot": shot, "standard_address": ""}
         vacant = analysis.get("dpv_vacant") == "Y"
         if vacant:
             # SOP 常见问题：房产空置 → 直接淘汰
