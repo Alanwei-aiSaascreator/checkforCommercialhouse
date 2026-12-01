@@ -513,6 +513,19 @@ def check_street_view(address: str, listing_url: str = "", tag: str = "maps",
         msg += f" | 吻合: {matched[:120]}"
     if diffs:
         msg += f" | 差异: {diffs[:120]}"
+    # 街景图无条件转正为展示图（2026-12-01 用户要求：一直存档就能直接用，
+    # 不必区分有无数据源照片——有原图时街景图作为第二张并排展示）
+    display = []
+    for i, s in enumerate(street_shots[:1]):
+        if s and os.path.exists(s):
+            from pathlib import Path as _Path
+            suffix = _Path(s).suffix or ".png"
+            p = _Path(config.SHOTS_DIR) / f"{tag}_photo_sv{i}{suffix}"
+            try:
+                _Path(s).rename(p)
+                display.append(str(p))
+            except Exception:
+                display.append(s)
     return {"status": status, "screenshot": street_shots[0],
             "extra_shots": street_shots[1:], "message": msg, "detail": result,
-            "photos": photos}
+            "photos": list(photos or []) + display}
