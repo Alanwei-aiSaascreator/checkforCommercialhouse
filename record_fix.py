@@ -49,7 +49,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="核查记录一站式纠正（占位图清洗/补房源照片/补查重截图）")
     ap.add_argument("--db", default=os.path.join(_ROOT, "data", "app.db"))
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--failed", action="store_true")
+    ap.add_argument("--failed", action="store_true",
+                    help="连「不通过/待人工」记录也处理（默认只处理「通过」）")
     args = ap.parse_args()
 
     db_path = args.db if os.path.isabs(args.db) else os.path.join(_ROOT, args.db)
@@ -59,8 +60,8 @@ def main() -> int:
     db = sqlite3.connect(db_path, timeout=60)
     db.row_factory = sqlite3.Row
 
-    concl_sql = "conclusion IN ('通过','不通过')" if args.failed else "conclusion='通过'"
-    rows = db.execute("SELECT id, address, screenshots FROM records WHERE " + concl_sql).fetchall()
+    concl_sql = ("conclusion IN ('通过','不通过','待人工')") if args.failed else "conclusion='通过'"
+    rows = db.execute("SELECT id, address, conclusion, screenshots FROM records WHERE " + concl_sql).fetchall()
 
     shots_dir = _SHOTS_DIR
     disk = sorted(os.listdir(shots_dir)) if os.path.isdir(shots_dir) else []
@@ -90,34 +91,91 @@ def main() -> int:
     except Exception:
         pass
 
-    # ---- A) 清洗：先全量统计跨记录重复的 _photo 内容 ----
+    # ---- A) 清洗（photo / opencorp / 失效引用全查）----
+    #  opencorp 反爬废图特征：OpenCorporates 被拦时截的 "We couldn't confirm
+    #  your browser" 页——多记录同字节、以纯白为主。跨 ≥3 记录重复即洗。
+    #  photo 重复统计必须按「楼」分组：同楼套间共用同一街景截图是合理的，
+    #  只有跨不同楼的相同字节图才是站点占位图。
+    try:
+        from server import store as _store
+        _norm = lambda a: _store.normalize(a or "")
+    except Exception:
+        _norm = lambda a: re.sub(r"[^a-z0-9]+", " ", (a or "").lower()).strip()
+    bld_of = {r["id"]: _norm(r["address"]) for r in rows}
     photo_hashes = {}
+    oc_hashes = Counter()
     for r in rows:
         for p in json.loads(r["screenshots"] or "[]"):
-            if "photo" in os.path.basename(p or "").lower() and os.path.exists(p):
+            low = os.path.basename(p or "").lower()
+            if "opencorp" in low and os.path.exists(p):
+                oc_hashes[_md5(p)] += 1
+            elif "photo" in low and os.path.exists(p):
                 photo_hashes.setdefault(r["id"], []).append(_md5(p))
-    dup_counter = Counter(h for hs in photo_hashes.values() for h in hs if h)
+    # 跨楼重复：hash -> 出现过的不同楼栋数
+    hash_blds = defaultdict(set)
+    for rid, hs in photo_hashes.items():
+        for h in hs:
+            if h:
+                hash_blds[h].add(bld_of[rid])
+    cross_dup = {h for h, blds in hash_blds.items() if len(blds) >= 3}
+    oc_dup = {h for h, c in oc_hashes.items() if c >= 3}   # 同一张拦截页挂了 ≥3 条
+
+    # OC 废图永久黑名单：一旦判定为反爬拦截页，按哈希永远否决——
+    # 避免清洗后引用数跌破阈值、废图又从磁盘/同楼复制溜回来的震荡
+    _JUNK_DB = os.path.join(_ROOT, "data", "oc_junk_hashes.json")
+    try:
+        with open(_JUNK_DB, encoding="utf-8") as f:
+            oc_junk = set(json.load(f))
+    except Exception:
+        oc_junk = set()
+    oc_junk |= (oc_dup & set(oc_hashes))          # 本轮新确认的废图入黑名单
+    oc_junk |= (set(oc_hashes) & shared)
+    try:
+        if not args.dry_run:
+            with open(_JUNK_DB, "w", encoding="utf-8") as f:
+                json.dump(sorted(oc_junk), f)
+    except Exception:
+        pass
 
     cleaned = {}   # rid -> 清洗后 screenshots
     removed_files = Counter()
     n_clean = 0
+    n_dead = 0
     for r in rows:
         keep, drop = [], []
         for p in json.loads(r["screenshots"] or "[]"):
             low = os.path.basename(p or "").lower()
+            if p and not os.path.exists(p):
+                # 失效引用：文件已不在磁盘（页面裂图的根源）
+                drop.append(p)
+                n_dead += 1
+                continue
+            if "opencorp" in low:
+                h = _md5(p) if p else ""
+                if h and (h in oc_junk or h in oc_dup or h in shared):
+                    drop.append(p)   # 反爬拦截页/已知占位图
+                else:
+                    keep.append(p)
+                continue
             if "photo" not in low:
                 keep.append(p)
                 continue
-            h = _md5(p) if os.path.exists(p) else ""
-            if (_SV_NAME.search(low) or (h and h in shared)
-                    or (h and dup_counter.get(h, 0) >= 3)):
+            # 本脚本 B 步自己挂的 _photo_sv_imp* 永远合法（源自 _maps 真实街景），
+            # 豁免一切哈希清洗——否则洗掉又挂回死循环
+            if "_sv_imp" in low:
+                keep.append(p)
+                continue
+            h = _md5(p) if p else ""
+            if ((p and _SV_NAME.search(os.path.basename(p)))
+                    or (h and h in shared)
+                    or (h and h in cross_dup)):
                 drop.append(p)
             else:
                 keep.append(p)
         if drop:
             n_clean += 1
             for p in drop:
-                removed_files[os.path.basename(p)] += 1
+                removed_files[os.path.basename(p) or "(空引用)"] += 1
             cleaned[r["id"]] = keep
 
     # ---- B) 补房源照片 ----
@@ -150,14 +208,9 @@ def main() -> int:
 
     # ---- C) 补查重截图 ----
     # 同楼分组：store.normalize（与流水线同一套归一规则）
-    try:
-        from server import store
-        norm = lambda a: store.normalize(a or "")
-    except Exception:
-        norm = lambda a: re.sub(r"[^a-z0-9]+", " ", (a or "").lower()).strip()
     by_building = defaultdict(list)
     for r in rows:
-        by_building[norm(r["address"])].append(r)
+        by_building[bld_of[r["id"]]].append(r)
 
     n_oc = 0
     for r in rows:
@@ -166,18 +219,22 @@ def main() -> int:
         if any("opencorp" in os.path.basename(p or "").lower() for p in shots):
             continue   # 已有查重截图
         got = ""
-        # ① 磁盘上本记录自己的 opencorp 截图
+        # ① 磁盘上本记录自己的 opencorp 截图（排除已判定为废图的）
         for f in oc_by_tag.get(f"r{rid}") or []:
-            got = os.path.join(shots_dir, f)
+            cand = os.path.join(shots_dir, f)
+            if _md5(cand) in oc_junk or _md5(cand) in oc_dup or _md5(cand) in shared:
+                continue   # 反爬拦截页/占位图，不挂
+            got = cand
             break
-        # ② 同楼其他记录已挂的查重截图
+        # ② 同楼其他记录已挂的查重截图（同样排除废图）
         if not got:
-            for sib in by_building.get(norm(r["address"]) or "_", []):
+            for sib in by_building.get(bld_of[rid] or "_", []):
                 if sib["id"] == rid:
                     continue
                 sib_shots = cleaned.get(sib["id"], json.loads(sib["screenshots"] or "[]"))
                 for p in sib_shots:
-                    if "opencorp" in os.path.basename(p or "").lower() and os.path.exists(p):
+                    if "opencorp" in os.path.basename(p or "").lower() and os.path.exists(p) \
+                            and _md5(p) not in oc_junk and _md5(p) not in oc_dup and _md5(p) not in shared:
                         got = p
                         break
                 if got:
@@ -187,7 +244,8 @@ def main() -> int:
             cleaned[rid] = shots + [got]
 
     # ---- 汇报 / 写库 ----
-    print(f"A) 清洗脏图：{n_clean} 条记录，移除 {sum(removed_files.values())} 张：")
+    print(f"A) 清洗脏图：{n_clean} 条记录，移除 {sum(removed_files.values())} 张"
+          f"（其中失效引用 {n_dead} 张）：")
     for f, c in removed_files.most_common(8):
         print(f"     {c:4d} × {f}")
     print(f"B) 补房源照片（磁盘街景复用）：{n_photo} 条")
