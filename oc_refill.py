@@ -63,8 +63,9 @@ def main() -> int:
             print(f"  [{i}/{len(targets)}] #{rid} ✓ 复用同楼首查截图")
             ok += 1
             continue
-        # 真查一次（check_duplicates 内部带缓存/限流/闸门处理/熔断）
-        res = opencorporates.check_duplicates(addr, tag=f"r{rid}")
+        # 真查一次：force=True 无视同址缓存（老缓存没存截图，命中只会空手而归）；
+        # check_duplicates 内部仍带限流/闸门处理/熔断保护
+        res = opencorporates.check_duplicates(addr, tag=f"r{rid}", force=True)
         shot = res.get("screenshot") or ""
         msg = res.get("message") or ""
         if shot and os.path.exists(shot):

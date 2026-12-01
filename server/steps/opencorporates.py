@@ -454,26 +454,28 @@ def _query_once(q: str, tag: str):
         browser.safe_close(page)
 
 
-def check_duplicates(address: str, tag: str = "oc") -> dict:
+def check_duplicates(address: str, tag: str = "oc", force: bool = False) -> dict:
     q = _strip_unit(address)
     limit = config.OPENCORPORATES_LIMIT
 
     # 同址命中缓存：直接出结论（同一楼栋的不同套间只查一次）。
     # 首查的截图一并复用（按文件名在 SHOTS_DIR 找回），导出查重列不再空。
+    # force=True（补图脚本用）：无视缓存真查一次，刷新缓存里的截图。
     key = _cache_key(q)
-    hit = _cache_get(key)
-    if hit is not None:
-        cached_shot = ""
-        fname = _cache_get_shot(key)
-        if fname:
-            p = Path(config.SHOTS_DIR) / fname
-            if p.is_file():
-                cached_shot = str(p)
-        if hit <= limit:
-            return {"status": "pass", "screenshot": cached_shot,
-                    "message": f"Found {hit} companies ≤ {limit}，查重通过（同址缓存）"}
-        return {"status": "fail", "screenshot": cached_shot,
-                "message": f"Found {hit} companies > {limit}，同址注册公司过多（同址缓存）"}
+    if not force:
+        hit = _cache_get(key)
+        if hit is not None:
+            cached_shot = ""
+            fname = _cache_get_shot(key)
+            if fname:
+                p = Path(config.SHOTS_DIR) / fname
+                if p.is_file():
+                    cached_shot = str(p)
+            if hit <= limit:
+                return {"status": "pass", "screenshot": cached_shot,
+                        "message": f"Found {hit} companies ≤ {limit}，查重通过（同址缓存）"}
+            return {"status": "fail", "screenshot": cached_shot,
+                    "message": f"Found {hit} companies > {limit}，同址注册公司过多（同址缓存）"}
 
     # 熔断冷却中：不再真的去打站点（也省下 Smarty 等上游步骤的无效消耗）
     cooling = _breaker_check()
