@@ -127,6 +127,10 @@ def _grab_listing_photos(listing_url: str, tag: str, limit: int = 3) -> list[str
     """
     if not listing_url:
         return []
+    # CBRE 写死不抓（2026-12-01 用户指定）：详情页图片抓取不稳定
+    # （mediaassets.cbre.com 跨源限制），CBRE 记录一律用 Google 街景当主图
+    if "cbre.com" in (listing_url or "").lower():
+        return []
     loopnet = _is_loopnet(listing_url)
     # 图片筛选：LoopNet 只认 CDN 路径 /i1//i2//i3/；其他站（Crexi）按「大图 + 排除图标」筛
     if loopnet:

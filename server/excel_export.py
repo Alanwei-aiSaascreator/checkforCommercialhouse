@@ -150,6 +150,11 @@ def _backfill_one(r: dict, mode: str) -> list:
         url = (r.get("listing_url") or "").strip()
         if not url:
             return []
+        # CBRE 写死走 Google 街景（2026-12-01 用户指定）：CBRE 详情页抓图
+        # 不稳定（mediaassets.cbre.com 跨源限制），不再浪费时间去试
+        src = (r.get("source") or "").strip().lower()
+        if src == "cbre" or "cbre.com" in url.lower():
+            return []
         try:
             return streetview.grab_listing_photos(url, tag=tag) or []
         except Exception:
