@@ -841,13 +841,16 @@ def safe_close(page) -> None:
 
 def shot(page, tag: str) -> str:
     """整页截图到 data/screenshots/{tag}_{ms}.png，失败返回空串。
-    毫秒时间戳：多朝向连拍时避免同秒同名互相覆盖。"""
+    毫秒时间戳：多朝向连拍时避免同秒同名互相覆盖。
+    失败必须打日志（2026-12-01：另一台设备步骤4截图成片缺失却无任何线索，
+    本函数静默吞异常导致无从定位——现在打印具体原因）。"""
     try:
         from pathlib import Path
         p = Path(config.SHOTS_DIR) / f"{tag}_{int(time.time() * 1000)}.png"
         page.screenshot(path=str(p), full_page=False, timeout=20000)
         return str(p)
-    except Exception:
+    except Exception as e:
+        print(f"[截图失败] {tag}: {type(e).__name__}: {e}", flush=True)
         return ""
 
 
