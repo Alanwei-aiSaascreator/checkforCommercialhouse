@@ -6,6 +6,7 @@
   截图文件按文件名归类：*smarty* / *photo*（数据源房源照片，不用 Google 街景图） / *opencorp*。
 """
 import os
+import re
 import time
 from pathlib import Path
 
@@ -61,19 +62,21 @@ def _source_display(source: str) -> str:
 def _classify_shots(screenshots: list) -> tuple:
     """把记录的截图归到 smarty / 房源照片 / 查重 三类。
 
-    房源照片列：只取数据源房源照片（文件名含 photo），**绝不用 Google 街景图**
-    （用户明确要求；maps/streetview/_photo_sv 文件一律不入此列——含早期版本
-    误把 Google 界面截图挂成 _photo 的存量，按后缀过滤）。最多 2 张并排。"""
+    房源照片列：数据源原图 + 街景兜底图（_photo_sv*，核查时已裁掉 Google UI，
+    CBRE 等抓不到原图的记录就用它——用户指定 CBRE 一律用 Google 街景那张）。
+    只排除未裁剪的原始核查截图（_maps_时间戳 / _streetview_时间戳，带网页
+    元素不能进展示）。最多 2 张并排。"""
     s_shot = oc_shot = ""
     photos: list = []
+    raw_sv = re.compile(r"_(?:maps|streetview)(?:_\d+)?\.(?:png|jpe?g|webp)$", re.I)
     for p in screenshots or []:
-        low = Path(p).name.lower()
+        name = Path(p).name
+        low = name.lower()
         if "smarty" in low and not s_shot:
             s_shot = p
-        elif ("opencorp" in low and not oc_shot):
+        elif "opencorp" in low and not oc_shot:
             oc_shot = p
-        elif ("photo" in low and len(photos) < 2
-              and not any(k in low for k in ("_maps", "streetview", "_sv"))):
+        elif "photo" in low and len(photos) < 2 and not raw_sv.search(name):
             photos.append(p)
     return s_shot, photos, oc_shot
 
