@@ -454,12 +454,37 @@ def _query_once(q: str, tag: str):
         browser.safe_close(page)
 
 
+def _junk_shot_hashes() -> set:
+    """record_fix.py 维护的 OC 废图黑名单（反爬拦截页等，按内容 md5）。
+    缓存复用截图前先过这道闸，防止废图借缓存传给新记录。"""
+    global _junk_mem
+    if _junk_mem is None:
+        try:
+            with open(config.DATA_DIR / "oc_junk_hashes.json", encoding="utf-8") as f:
+                _junk_mem = set(json.load(f))
+        except Exception:
+            _junk_mem = set()
+    return _junk_mem
+
+
+_junk_mem = None
+
+
+def _file_md5(path: Path) -> str:
+    try:
+        import hashlib
+        return hashlib.md5(path.read_bytes()).hexdigest()
+    except Exception:
+        return ""
+
+
 def check_duplicates(address: str, tag: str = "oc", force: bool = False) -> dict:
     q = _strip_unit(address)
     limit = config.OPENCORPORATES_LIMIT
 
     # 同址命中缓存：直接出结论（同一楼栋的不同套间只查一次）。
     # 首查的截图一并复用（按文件名在 SHOTS_DIR 找回），导出查重列不再空。
+    # 复用前过废图黑名单；缓存无图/图已失效时落到真查询补截（写回缓存）。
     # force=True（补图脚本用）：无视缓存真查一次，刷新缓存里的截图。
     key = _cache_key(q)
     if not force:
@@ -470,12 +495,18 @@ def check_duplicates(address: str, tag: str = "oc", force: bool = False) -> dict
             if fname:
                 p = Path(config.SHOTS_DIR) / fname
                 if p.is_file():
-                    cached_shot = str(p)
-            if hit <= limit:
-                return {"status": "pass", "screenshot": cached_shot,
-                        "message": f"Found {hit} companies ≤ {limit}，查重通过（同址缓存）"}
-            return {"status": "fail", "screenshot": cached_shot,
-                    "message": f"Found {hit} companies > {limit}，同址注册公司过多（同址缓存）"}
+                    h = _file_md5(p)
+                    if h and h in _junk_shot_hashes():
+                        cached_shot = ""   # 废图（反爬拦截页）不外传
+                    else:
+                        cached_shot = str(p)
+            if cached_shot:
+                if hit <= limit:
+                    return {"status": "pass", "screenshot": cached_shot,
+                            "message": f"Found {hit} companies ≤ {limit}，查重通过（同址缓存）"}
+                return {"status": "fail", "screenshot": cached_shot,
+                        "message": f"Found {hit} companies > {limit}，同址注册公司过多（同址缓存）"}
+            # 缓存无有效截图：不空手返回，落到真查询补一张（下方流程会写回缓存）
 
     # 熔断冷却中：不再真的去打站点（也省下 Smarty 等上游步骤的无效消耗）
     cooling = _breaker_check()
