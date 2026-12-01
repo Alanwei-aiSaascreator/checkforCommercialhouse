@@ -62,17 +62,19 @@ def _classify_shots(screenshots: list) -> tuple:
     """把记录的截图归到 smarty / 房源照片 / 查重 三类。
 
     房源照片列：只取数据源房源照片（文件名含 photo），**绝不用 Google 街景图**
-    （用户明确要求；maps/streetview 文件一律不入此列）。最多 2 张并排。"""
+    （用户明确要求；maps/streetview/_photo_sv 文件一律不入此列——含早期版本
+    误把 Google 界面截图挂成 _photo 的存量，按后缀过滤）。最多 2 张并排。"""
     s_shot = oc_shot = ""
     photos: list = []
     for p in screenshots or []:
         low = Path(p).name.lower()
         if "smarty" in low and not s_shot:
             s_shot = p
-        elif "photo" in low and len(photos) < 2:
-            photos.append(p)
-        elif "opencorp" in low and not oc_shot:
+        elif ("opencorp" in low and not oc_shot):
             oc_shot = p
+        elif ("photo" in low and len(photos) < 2
+              and not any(k in low for k in ("_maps", "streetview", "_sv"))):
+            photos.append(p)
     return s_shot, photos, oc_shot
 
 

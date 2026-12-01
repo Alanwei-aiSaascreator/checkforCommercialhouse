@@ -13,10 +13,12 @@ message 示例（与既有档案一致）：Found 0 companies ≤ 5，查重通�
   4. 解析不到时重试一次，message 带上 url/title/正文片段，便于定位是封 IP 还是改版。
 """
 import json
+import os
 import random
 import re
 import threading
 import time
+from pathlib import Path
 from urllib.parse import quote_plus
 
 from .. import browser, config
@@ -366,10 +368,24 @@ def _cache_get(key: str):
     return n
 
 
-def _cache_put(key: str, n: int) -> None:
+def _cache_get_shot(key: str) -> str:
+    """首查截图文件名（同楼其他套间复用，导出查重列不再空）。"""
+    with _cache_lock:
+        item = _cache_all().get(key) or {}
+        try:
+            ts = float(item.get("ts") or 0)
+        except (TypeError, ValueError):
+            return ""
+    if time.time() - ts > _CACHE_TTL:
+        return ""
+    return str(item.get("shot") or "")
+
+
+def _cache_put(key: str, n: int, shot: str = "") -> None:
     with _cache_lock:
         d = _cache_all()
-        d[key] = {"n": int(n), "ts": time.time()}
+        d[key] = {"n": int(n), "ts": time.time(),
+                  "shot": os.path.basename(shot or "")}   # 只存文件名，防跨机路径失效
         try:
             tmp = _CACHE_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
@@ -442,14 +458,21 @@ def check_duplicates(address: str, tag: str = "oc") -> dict:
     q = _strip_unit(address)
     limit = config.OPENCORPORATES_LIMIT
 
-    # 同址命中缓存：直接出结论（同一楼栋的不同套间只查一次）
+    # 同址命中缓存：直接出结论（同一楼栋的不同套间只查一次）。
+    # 首查的截图一并复用（按文件名在 SHOTS_DIR 找回），导出查重列不再空。
     key = _cache_key(q)
     hit = _cache_get(key)
     if hit is not None:
+        cached_shot = ""
+        fname = _cache_get_shot(key)
+        if fname:
+            p = Path(config.SHOTS_DIR) / fname
+            if p.is_file():
+                cached_shot = str(p)
         if hit <= limit:
-            return {"status": "pass", "screenshot": "",
+            return {"status": "pass", "screenshot": cached_shot,
                     "message": f"Found {hit} companies ≤ {limit}，查重通过（同址缓存）"}
-        return {"status": "fail", "screenshot": "",
+        return {"status": "fail", "screenshot": cached_shot,
                 "message": f"Found {hit} companies > {limit}，同址注册公司过多（同址缓存）"}
 
     # 熔断冷却中：不再真的去打站点（也省下 Smarty 等上游步骤的无效消耗）
@@ -475,7 +498,7 @@ def check_duplicates(address: str, tag: str = "oc") -> dict:
                 "message": msg or "OpenCorporates 结果页未解析到注册公司数"}
 
     _breaker_on_success()
-    _cache_put(key, n)
+    _cache_put(key, n, shot)
     if n <= limit:
         return {"status": "pass", "screenshot": shot or "",
                 "message": f"Found {n} companies ≤ {limit}，查重通过"}
