@@ -30,7 +30,9 @@ _ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _ROOT)
 _SHOTS_DIR = os.path.join(_ROOT, "data", "screenshots")
 
-_SV_NAME = re.compile(r"(_maps|streetview|_sv)", re.I)
+# 只洗「原始未裁剪的核查截图」：文件名是 _maps_时间戳 / _streetview_时间戳。
+# _photo_sv*（街景兜底展示图，已裁掉 UI）是合法展示图，不在清洗之列。
+_SV_NAME = re.compile(r"_(?:maps|streetview)(?:_\d+)?\.(?:png|jpe?g|webp)$", re.I)
 _DISK_SV = re.compile(r"^(r\d+)_(?:maps|streetview)(?:_\d+)?\.(?:png|jpe?g|webp)$", re.I)
 _OC_FILE = re.compile(r"^(r\d+)_opencorp.*\.(?:png|jpe?g|webp)$", re.I)
 
@@ -124,7 +126,7 @@ def main() -> int:
     for r in rows:
         shots = cleaned.get(r["id"], json.loads(r["screenshots"] or "[]"))
         if any("photo" in os.path.basename(p or "").lower()
-               and not _SV_NAME.search(os.path.basename(p or "").lower())
+               and not _SV_NAME.search(os.path.basename(p or ""))
                for p in shots):
             continue   # 已有干净的房源照片
         files = sv_by_tag.get(f"r{r['id']}") or []
