@@ -488,6 +488,9 @@ class TaskRunner:
                         if hit:
                             skip_failed += 1
                             continue
+                        # 库内硬去重（任何结论都算，防重跑/手动路径重复入库）
+                        if store.has_record_for_address(c["address"]):
+                            continue
                         c["source"] = source_key    # 记录归属哪条线（多源时按候选标记）
                         fresh.append(c)
                     if skip_known or skip_failed:
@@ -537,6 +540,10 @@ class TaskRunner:
                     for c in batch:
                         norm = store.normalize(c["address"])
                         if norm in seen_addrs:      # 跨源去重：同楼多平台挂牌只跑一次
+                            continue
+                        # 库内硬去重（任何结论都算）：与 _process_one 的闸双保险，
+                        # 避免重复候选占队列、白跑 Smarty 前的流程
+                        if store.has_record_for_address(c["address"]):
                             continue
                         seen_addrs.add(norm)
                         yield c
@@ -644,6 +651,13 @@ class TaskRunner:
             # 查重前置：与收录表比对
             if store.is_known_address(addr):
                 self.emit(f"命中收录表（已收录过），跳过 → {addr}", "warn")
+                return
+
+            # 库内硬去重：任何结论的既有记录都算（收录表只记「通过」，
+            # 待人工/不通过/核查中会漏——手动重贴链接或重跑时同一地址
+            # 重复入库，2026-12-01 用户实证导出表同地址两行）
+            if store.has_record_for_address(addr):
+                self.emit(f"库内已有该地址的核查记录（不重复核查）→ {addr}", "warn")
                 return
 
             # 失败档案前置：此前失败过的地址快速跳过（不耗 Smarty 额度/流程时间）。

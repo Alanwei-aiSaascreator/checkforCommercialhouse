@@ -339,6 +339,22 @@ def flush_running_records() -> int:
             con.close()
 
 
+def has_record_for_address(address: str) -> bool:
+    """库里是否已有该楼栋的核查记录（任何结论都算，含核查中/待人工/不通过）。
+
+    为什么必须有这道闸：收录表只在「通过」时写入，待人工/不通过/核查中的
+    记录不进收录表——手动重贴链接或任务重跑时，同一地址会再次走全流程
+    重复入库（2026-12-01 用户实证：导出表同一地址出现两行）。records 表
+    按 address_norm 查一次，一栋楼永远只有一条记录。"""
+    con = _con()
+    try:
+        row = con.execute("SELECT 1 FROM records WHERE address_norm=? LIMIT 1",
+                          (normalize(address),)).fetchone()
+        return row is not None
+    finally:
+        con.close()
+
+
 def insert_record(d: dict) -> int:
     addr = d.get("address", "")
     # 新记录默认"核查中"：流水线跑到判定步骤才会写终局结论。
