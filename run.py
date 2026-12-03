@@ -152,6 +152,10 @@ def api_record_create(body: dict):
         "notes": (body.get("notes") or "").strip(),
         "conclusion": conclusion,
     })
+    if not rid:
+        # insert_record 在锁内复查过地址/链接：返回 0 说明库里已有同一栋楼
+        # 或同一挂牌链接，手动新增也必须拦住（昨天只拦了流水线，漏了这里）。
+        raise HTTPException(409, "库内已有该地址/该链接的核查记录，不重复新增")
     if conclusion == "通过":
         store.import_known_addresses([addr], source="manual")
     return {"ok": True, "id": rid}
@@ -178,6 +182,12 @@ def api_record_update(record_id: int, body: dict):
         raise HTTPException(400, "地址不能为空")
     if not fields:
         raise HTTPException(400, "没有可更新的字段")
+    # 手动改地址/链接时也要守楼栋级唯一：排除自己后仍命中别条就拒绝，
+    # 否则编辑一条旧记录就能造出同一栋楼的第二个核查记录。
+    if "address" in fields or "listing_url" in fields:
+        url = str(fields.get("listing_url", old.get("listing_url", "")) or "").strip()
+        if store.has_record_for_address(addr, url, exclude_id=record_id):
+            raise HTTPException(409, "库内已有该地址/该链接的核查记录，不重复保存")
     # “通过”本身只是人工标注；是否进入步骤3/4由前端单独询问，
     # 因此主任务运行时仍可以先标注通过，但不能启动补充核查。
     # conclusion 手动改为"通过" → 同步写入收录表（与流水线行为一致）；

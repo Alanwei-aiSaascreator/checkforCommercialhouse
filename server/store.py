@@ -368,7 +368,7 @@ def flush_running_records() -> int:
 
 
 def _find_existing_record_id(con: sqlite3.Connection, address: str,
-                             listing_url: str = "") -> int:
+                             listing_url: str = "", exclude_id: int = 0) -> int:
     """同楼（address_norm）或同挂牌链接（去查询串/斜杠）是否已入库，返回记录 id。
 
     地址命中用索引查询；URL 命中先查常见尾部变体，再扫一遍做规范化比对
@@ -377,25 +377,28 @@ def _find_existing_record_id(con: sqlite3.Connection, address: str,
     """
     norm = normalize(address)
     if norm:
-        row = con.execute("SELECT id FROM records WHERE address_norm=? LIMIT 1",
-                          (norm,)).fetchone()
+        row = con.execute(
+            "SELECT id FROM records WHERE address_norm=? AND id!=? LIMIT 1",
+            (norm, exclude_id)).fetchone()
         if row:
             return int(row["id"])
     url = canonical_listing_url(listing_url)
     if not url:
         return 0
     row = con.execute(
-        "SELECT id FROM records WHERE LOWER(TRIM(listing_url)) IN (?,?) LIMIT 1",
-        (url, url + "/")).fetchone()
+        "SELECT id FROM records WHERE LOWER(TRIM(listing_url)) IN (?,?) AND id!=? LIMIT 1",
+        (url, url + "/", exclude_id)).fetchone()
     if row:
         return int(row["id"])
-    for r in con.execute("SELECT id, listing_url FROM records").fetchall():
+    for r in con.execute("SELECT id, listing_url FROM records WHERE id!=?",
+                         (exclude_id,)).fetchall():
         if canonical_listing_url(r["listing_url"]) == url:
             return int(r["id"])
     return 0
 
 
-def has_record_for_address(address: str, listing_url: str = "") -> bool:
+def has_record_for_address(address: str, listing_url: str = "",
+                           exclude_id: int = 0) -> bool:
     """库里是否已有该楼栋/该挂牌链接的核查记录（任何结论都算）。
 
     为什么必须有这道闸：收录表只在「通过」时写入，待人工/不通过/核查中的
@@ -406,7 +409,7 @@ def has_record_for_address(address: str, listing_url: str = "") -> bool:
     """
     con = _con()
     try:
-        return _find_existing_record_id(con, address, listing_url) > 0
+        return _find_existing_record_id(con, address, listing_url, exclude_id) > 0
     finally:
         con.close()
 
