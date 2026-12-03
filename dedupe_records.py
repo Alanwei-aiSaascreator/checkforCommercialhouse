@@ -8,8 +8,13 @@ slug 会产生「Ave 102」这种裸房号，旧 normalize 只去显式 Ste/Suit
 address_norm 重新归一。
 
 分组键（任一命中即视为同一楼/同一房源）：
-  1. 楼栋级归一化地址（新规则，裸房号/楼层号也会去掉）
-  2. 规范化挂牌链接（去查询串/锚点/末尾斜杠/大小写）
+  1. 楼栋级归一化地址 + 城市/州（新规则，裸房号/楼层号也会去掉）
+  2. 规范化挂牌链接 + 城市/州（去查询串/锚点/末尾斜杠/大小写）
+
+城市/州必须参与分组：2026-12-03 实测旧版把「6060 Center Drive」在
+Los Angeles / Visalia / Fairfield / Rialto 等不同城市的记录合成一组，
+误删了不同楼盘。现在没有城市/州线索时**只按链接**归并，绝不按裸街址
+跨城市合并。
 
 保留谁：结论优先级 通过 > 不通过 > 待人工 > 核查中；同级保留字段更全、
 截图更多的那条；完全同级保留最早一条（ID 稳定）。
@@ -22,6 +27,7 @@ address_norm 重新归一。
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -36,6 +42,49 @@ from server import store  # noqa: E402
 _CONCLUSION_RANK = {"通过": 4, "不通过": 3, "待人工": 2, "核查中": 1}
 _FIELDS = ("price", "agent", "phone", "email", "area", "step1", "step2",
            "step3", "step4", "notes")
+_US_STATES = {
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID",
+    "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS",
+    "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK",
+    "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
+    "WI", "WY", "DC",
+}
+_STATE_ALT = "|".join(sorted(_US_STATES))
+
+
+def _address_location(raw: str) -> tuple:
+    """从 '..., Los Angeles, CA 90045' / '..., Visalia CA' 取 (city, state)。"""
+    s = str(raw or "")
+    m = re.search(
+        r",\s*([A-Za-z][A-Za-z .'\-]*?)\s*,?\s*\b(" + _STATE_ALT + r")\b",
+        s, re.I)
+    if not m:
+        return ("", "")
+    city = re.sub(r"\s+", " ", m.group(1)).strip(" ,")
+    return (city.lower(), m.group(2).upper())
+
+
+def _url_location(url: str) -> tuple:
+    """从 /ca/los-angeles/... 或 /us/ca/calabasas/... 取 (city, state)。"""
+    s = str(url or "").lower()
+    m = re.search(r"/us/([a-z]{2})/([a-z0-9\-]+)/", s)
+    if not m:
+        m = re.search(r"/([a-z]{2})/([a-z0-9\-]+)/\d+-", s)
+    if not m:
+        return ("", "")
+    state, city = m.group(1).upper(), m.group(2).replace("-", " ")
+    return (city, state) if state in _US_STATES else ("", "")
+
+
+def _record_location(row) -> tuple:
+    """展示地址优先，其次原始 norm，最后才从 URL 路径补城市/州。"""
+    for value, fn in ((row["address"], _address_location),
+                      (row["address_norm"], _address_location),
+                      (row["listing_url"], _url_location)):
+        loc = fn(value)
+        if loc[1]:
+            return loc
+    return ("", "")
 
 
 class _DSU:
@@ -73,14 +122,17 @@ def _build_groups(rows) -> list:
     dsu = _DSU([r["id"] for r in rows])
     owner = {}
     for r in rows:
+        loc = _record_location(r)
         keys = set()
-        for value in (r["address_norm"], r["address"]):
-            n = store.normalize(value or "")
-            if n:
-                keys.add("n:" + n)
+        # 没有城市/州线索时绝不按裸街址归并：同名街道在不同城市是不同楼盘。
+        if loc[1]:
+            for value in (r["address_norm"], r["address"]):
+                n = store.normalize(value or "")
+                if n:
+                    keys.add(("a", n, loc))
         url = store.canonical_listing_url(r["listing_url"])
         if url:
-            keys.add("u:" + url)
+            keys.add(("u", url, loc))
         for key in keys:
             if key in owner:
                 dsu.union(r["id"], owner[key])
