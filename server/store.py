@@ -159,6 +159,8 @@ _SUFFIX_MAP = {
     "plz": "plaza",
     "ctr": "center",
 }
+# 判定“街道后缀后紧跟的是裸房号”用：缩写和全称都在里面。
+_STREET_SUFFIX_WORDS = set(_SUFFIX_MAP) | set(_SUFFIX_MAP.values()) | {"broadway"}
 
 
 def normalize(address: str) -> str:
@@ -166,6 +168,10 @@ def normalize(address: str) -> str:
 
     用于查重比对——同一栋楼的不同写法（St/Street、Ln/Lane、带不带 ZIP+4、
     带不带楼层）必须归成同一个 key，否则一楼会被当成多楼重复入库。
+
+    2026-12-03 补：OfficeSpace URL slug 会产出「7621 N Del Mar Ave 102」、
+    「... Kirkwood Highway 1st」这种**不带 Ste/Floor 关键字的裸房号/楼层号**，
+    以前只有显式关键字才删，导致同楼一个 key 带 102、一个不带，去重漏网。
     """
     s = str(address)
     # 1) 去套间/房间/单元号（"Ste 302A"、"Unit 5"、"#12"）
@@ -175,11 +181,25 @@ def normalize(address: str) -> str:
     s = re.sub(r"\b(?:floor|fl)\s*\d+", " ", s, flags=re.I)
     # 3) 去末尾 ZIP / ZIP+4（"19801"、"19801-5524"）——必须在标点清理前做
     s = re.sub(r"\s+\d{5}(?:-\d{4})?\s*$", " ", s.strip())
-    # 4) 标点 → 空格、小写
-    s = re.sub(r"[^a-z0-9]+", " ", s.lower())
-    # 5) 街道后缀归一（St→street、Ln→lane…），消除缩写差异
-    s = " ".join(_SUFFIX_MAP.get(t, t) for t in s.split())
-    return " ".join(s.split())
+    # 4) 标点 → 空格、小写；街道后缀归一（St→street、Ln→lane…）
+    tokens = [_SUFFIX_MAP.get(t, t) for t in re.sub(r"[^a-z0-9]+", " ", s.lower()).split()]
+    # 5) 去街道后缀后紧跟的裸房号/楼层号（"Avenue 102" / "Highway 1st" / "Street 12A"）
+    #    只删紧跟后缀的第一个 token：城市/州/街道名本身不会被误删。
+    suffix_pos = [i for i, t in enumerate(tokens) if t in _STREET_SUFFIX_WORDS]
+    if suffix_pos:
+        i = suffix_pos[-1] + 1
+        if i < len(tokens) and re.fullmatch(r"\d{1,5}(?:st|nd|rd|th)?[a-z]?", tokens[i]):
+            tokens.pop(i)
+    return " ".join(tokens)
+
+
+def canonical_listing_url(url: str) -> str:
+    """挂牌链接的比对键：去查询串/锚点、去末尾斜杠、统一小写。
+
+    同一条房源被复制两次只差 ?utm=... 或末尾斜杠时，不能当成两条记录。
+    """
+    s = re.sub(r"[?#].*$", "", str(url or "").strip().lower())
+    return s.rstrip("/")
 
 
 def normalize_precise(address: str) -> str:
@@ -283,6 +303,14 @@ def _migrate(con: sqlite3.Connection) -> None:
     con.execute("UPDATE records SET seq_pass=NULL, seq_fail=NULL, seq_manual=NULL")
     for conclusion in _SEQ_COL:
         _renumber_list(con, conclusion)
+    # normalize 规则升级后把存量 address_norm 重新归一（以旧 norm 为源，
+    # 不用展示地址，保住 Smarty 缓存 key 的原始挂牌地址语义）。
+    # 2026-12-03：裸房号（"Ave 102" / "Highway 1st"）不再残留。
+    for row in con.execute("SELECT id, address_norm FROM records").fetchall():
+        new_norm = normalize(row["address_norm"] or "")
+        if new_norm and new_norm != row["address_norm"]:
+            con.execute("UPDATE records SET address_norm=? WHERE id=?",
+                        (new_norm, row["id"]))
     # 清理历史残留：结论是"待人工"但没有任何证据（无备注、无截图、非流水线记录）
     # 的行——多为任务中断/异常时留下的半成品，人工无从看起，统一改为不通过。
     # 流水线记录有 source 标记且转人工时必带 notes，不会被误伤。
@@ -339,23 +367,52 @@ def flush_running_records() -> int:
             con.close()
 
 
-def has_record_for_address(address: str) -> bool:
-    """库里是否已有该楼栋的核查记录（任何结论都算，含核查中/待人工/不通过）。
+def _find_existing_record_id(con: sqlite3.Connection, address: str,
+                             listing_url: str = "") -> int:
+    """同楼（address_norm）或同挂牌链接（去查询串/斜杠）是否已入库，返回记录 id。
+
+    地址命中用索引查询；URL 命中先查常见尾部变体，再扫一遍做规范化比对
+    （存量 URL 可能带 ?utm=... 或大小写差异）。调用方必须已持 _lock 并传入
+    同一个连接，保证「检查 + 插入」不会被 8 个工人并发穿插。
+    """
+    norm = normalize(address)
+    if norm:
+        row = con.execute("SELECT id FROM records WHERE address_norm=? LIMIT 1",
+                          (norm,)).fetchone()
+        if row:
+            return int(row["id"])
+    url = canonical_listing_url(listing_url)
+    if not url:
+        return 0
+    row = con.execute(
+        "SELECT id FROM records WHERE LOWER(TRIM(listing_url)) IN (?,?) LIMIT 1",
+        (url, url + "/")).fetchone()
+    if row:
+        return int(row["id"])
+    for r in con.execute("SELECT id, listing_url FROM records").fetchall():
+        if canonical_listing_url(r["listing_url"]) == url:
+            return int(r["id"])
+    return 0
+
+
+def has_record_for_address(address: str, listing_url: str = "") -> bool:
+    """库里是否已有该楼栋/该挂牌链接的核查记录（任何结论都算）。
 
     为什么必须有这道闸：收录表只在「通过」时写入，待人工/不通过/核查中的
     记录不进收录表——手动重贴链接或任务重跑时，同一地址会再次走全流程
     重复入库（2026-12-01 用户实证：导出表同一地址出现两行）。records 表
-    按 address_norm 查一次，一栋楼永远只有一条记录。"""
+    按 address_norm 查一次，一栋楼永远只有一条记录；同一 URL 改了写法时
+    也按 URL 命中，避免「7621 N Del Mar Ave Ste 102」换皮再入库。
+    """
     con = _con()
     try:
-        row = con.execute("SELECT 1 FROM records WHERE address_norm=? LIMIT 1",
-                          (normalize(address),)).fetchone()
-        return row is not None
+        return _find_existing_record_id(con, address, listing_url) > 0
     finally:
         con.close()
 
 
 def insert_record(d: dict) -> int:
+    """插入新记录；重复地址/URL 直接返回 0，不新建（工人并发下的最后一道闸）。"""
     addr = d.get("address", "")
     # 新记录默认"核查中"：流水线跑到判定步骤才会写终局结论。
     # 不再把"待人工"当默认值——否则任务运行中/中断时，半成品记录全堆进人工队列。
@@ -363,6 +420,8 @@ def insert_record(d: dict) -> int:
     with _lock:
         con = _con()
         try:
+            if _find_existing_record_id(con, addr, d.get("listing_url", "")):
+                return 0
             cur = con.execute(
                 """INSERT INTO records (created_at, address, address_norm, price, agent,
                      phone, email, listing_url, step1, screenshots, area, source, conclusion)

@@ -9,7 +9,7 @@
 """
 import re
 
-from .. import browser
+from .. import browser, store
 from . import paginate
 from .loopnet import monthly_price
 
@@ -263,7 +263,9 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         addr = p["address"]
         if not addr or not re.search(r"\d", addr):
             continue
-        key = re.sub(r"[^a-z0-9]+", "", addr.lower())
+        # 用楼栋级归一化地址 + 规范链接去重：同一栋楼的裸房号/后缀写法差异
+        # （... Ave 102 / ... Avenue Suite 102）不能漏成两条候选。
+        key = (store.normalize(addr), store.canonical_listing_url(c.get("url", "")))
         if key in seen:
             continue
         seen.add(key)

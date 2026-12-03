@@ -489,7 +489,7 @@ class TaskRunner:
                             skip_failed += 1
                             continue
                         # 库内硬去重（任何结论都算，防重跑/手动路径重复入库）
-                        if store.has_record_for_address(c["address"]):
+                        if store.has_record_for_address(c["address"], c.get("listing_url", "")):
                             continue
                         c["source"] = source_key    # 记录归属哪条线（多源时按候选标记）
                         fresh.append(c)
@@ -543,7 +543,7 @@ class TaskRunner:
                             continue
                         # 库内硬去重（任何结论都算）：与 _process_one 的闸双保险，
                         # 避免重复候选占队列、白跑 Smarty 前的流程
-                        if store.has_record_for_address(c["address"]):
+                        if store.has_record_for_address(c["address"], c.get("listing_url", "")):
                             continue
                         seen_addrs.add(norm)
                         yield c
@@ -656,8 +656,8 @@ class TaskRunner:
             # 库内硬去重：任何结论的既有记录都算（收录表只记「通过」，
             # 待人工/不通过/核查中会漏——手动重贴链接或重跑时同一地址
             # 重复入库，2026-12-01 用户实证导出表同地址两行）
-            if store.has_record_for_address(addr):
-                self.emit(f"库内已有该地址的核查记录（不重复核查）→ {addr}", "warn")
+            if store.has_record_for_address(addr, cand.get("listing_url", "")):
+                self.emit(f"库内已有该地址/该链接的核查记录（不重复核查）→ {addr}", "warn")
                 return
 
             # 失败档案前置：此前失败过的地址快速跳过（不耗 Smarty 额度/流程时间）。
@@ -711,6 +711,11 @@ class TaskRunner:
                 "source": c_source,   # 记录归属哪条线（多源时按候选实际来源）
                 "screenshots": [],  # SOP：搜索页截图不入档
             })
+            if not record_id:
+                # 并发兜底：另一个工人刚好在同一地址/同一 URL 上完成插入。
+                # insert_record 在锁内复查过，返回 0 表示已有记录，本条直接退出。
+                self.emit(f"库内已有该地址/该链接的核查记录（并发去重）→ {addr}", "warn")
+                return
             self.current_record = record_id
             inflight[wid] = record_id
             shots = []
