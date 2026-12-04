@@ -21,9 +21,16 @@ from . import browser
 COLUMNS = ["编码", "序号", "地址", "价格", "面积/人数", "中介姓名", "电话",
            "网址", "smarty截图", "房源照片", "查重截图", "邮箱", "数据源"]
 
-# 列宽（字符数；截图列略宽以容纳缩略图）
-_WIDTHS = [8, 6, 42, 10, 9, 16, 15, 40, 16, 16, 16, 26, 12]
-_IMG_W = 150  # 内嵌图显示宽度（像素）
+# 列宽（字符数；Excel 1 字符宽约 7px）
+# 截图列必须按 _IMG_W 实际像素留够宽度，否则图片会溢出到相邻列：
+#   smarty截图 / 查重截图 各一张图 → ≥150px ≈ 22 字符；
+#   房源照片列两张并排 → ≥300px ≈ 44 字符。
+# 旧值三列都是 16 字符，第二张房源照片右移 150px 后正好压在查重截图上。
+_IMG_W = 150          # 内嵌图显示宽度（像素）
+_IMG_COL_W = 24       # 150px 单图列宽（留余量）
+_PHOTO_COL_W = 46     # 2×150px 双图列宽（留余量）
+_WIDTHS = [8, 6, 42, 10, 9, 16, 15, 40,
+           _IMG_COL_W, _PHOTO_COL_W, _IMG_COL_W, 26, 12]
 _ROW_H = 100  # 截图行高（像素换算 pt：px * 0.75）
 
 
@@ -83,7 +90,8 @@ def _classify_shots(screenshots: list) -> tuple:
 
 def _embed(ws, col_idx: int, row_idx: int, img_path: str, offset_col: int = 0):
     """把图片内嵌到 (row_idx, col_idx+offset_col) 单元格，等比缩放到 _IMG_W 宽。
-    offset_col 用于房源照片多张并排（每张占 2 列宽度的偏移用像素算，不占列）。"""
+    offset_col 用于房源照片多张并排：在本列内按像素右移，不跨列，
+    否则会压到后面的「查重截图」列。"""
     if not img_path or not Path(img_path).is_file():
         if offset_col == 0:   # 只有第一格才写提示文字（避免多张时重复写）
             ws.cell(row=row_idx, column=col_idx,
@@ -95,7 +103,7 @@ def _embed(ws, col_idx: int, row_idx: int, img_path: str, offset_col: int = 0):
         ratio = min(_IMG_W / img.width, 96 / max(img.height, 1))
         img.width = int(img.width * ratio)
         img.height = int(img.height * ratio)
-        # 多张并排：向右偏移 _IMG_W 像素（EMU 换算 1px≈9525EMU）
+        # 多张并排：在本列内向右偏移 _IMG_W 像素（EMU 换算 1px≈9525EMU）
         anchor_cell = f"{get_column_letter(col_idx)}{row_idx}"
         if offset_col:
             from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, AnchorMarker
