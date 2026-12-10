@@ -368,6 +368,27 @@ def _cache_get(key: str):
     return n
 
 
+def _legacy_crop_shot(fname: str) -> str:
+    """旧缓存是整页 1440x900 截图，首次复用时裁成新的红框范围。
+
+    只处理标准视口的 `_opencorp_` 图，避免误裁别的截图；裁好的 `_crop.png`
+    落同一目录，之后直接复用，不需要重新访问 OpenCorporates。"""
+    if not fname or "_opencorp_" not in fname:
+        return fname
+    src = Path(config.SHOTS_DIR) / fname
+    crop = src.with_name(src.stem + "_crop.png")
+    if crop.exists():
+        return crop.name
+    try:
+        from PIL import Image
+        if src.exists() and Image.open(src).size == (1440, 900):
+            Image.open(src).crop((108, 109, 1319, 480)).save(crop)
+            return crop.name
+    except Exception:
+        pass
+    return fname
+
+
 def _cache_get_shot(key: str) -> str:
     """首查截图文件名（同楼其他套间复用，导出查重列不再空）。"""
     with _cache_lock:
@@ -378,7 +399,7 @@ def _cache_get_shot(key: str) -> str:
             return ""
     if time.time() - ts > _CACHE_TTL:
         return ""
-    return str(item.get("shot") or "")
+    return _legacy_crop_shot(str(item.get("shot") or ""))
 
 
 def _cache_put(key: str, n: int, shot: str = "") -> None:
@@ -392,6 +413,24 @@ def _cache_put(key: str, n: int, shot: str = "") -> None:
             tmp.replace(_CACHE_FILE)
         except Exception:
             pass
+
+
+def _shot_result(page, tag: str) -> str:
+    """只截 OpenCorporates 的结果区（用户 2026-12-10 指定：红框范围）。
+
+    红框实测就是 `#page_container`：包含 Found N companies、搜索框、
+    右侧数据广告，不含页头、Cookie 弹窗和页脚。元素截图比按坐标裁切稳，
+    页面缩放/视口变化时不会跑偏。拦截页没有这个元素时退回整页截图。"""
+    try:
+        el = page.locator("#page_container").first
+        if el.count() and el.is_visible():
+            p = Path(config.SHOTS_DIR) / f"{tag}_opencorp_{int(time.time() * 1000)}.png"
+            el.screenshot(path=str(p), timeout=20000)
+            if p.exists() and p.stat().st_size > 1000:
+                return str(p)
+    except Exception:
+        pass
+    return browser.shot(page, f"{tag}_opencorp") or ""
 
 
 def _query_once(q: str, tag: str):
@@ -416,7 +455,7 @@ def _query_once(q: str, tag: str):
             browser.goto_retry(page, _HOME_URL, timeout=45000, wait=2500)
             _wait_human_gate(page)
             if not _submit_by_typing(page, q):
-                shot = browser.shot(page, f"{tag}_opencorp")
+                shot = _shot_result(page, tag)
                 return None, shot or "", "OpenCorporates 未能提交查询（页面未就绪）"
 
         n, body, diag = _read_count(page)
@@ -435,7 +474,7 @@ def _query_once(q: str, tag: str):
             except Exception:
                 pass
 
-        shot = browser.shot(page, f"{tag}_opencorp")
+        shot = _shot_result(page, tag)
         if n is None:
             low = (body or "").lower()
             if any(w in low for w in _CAPTCHA_WORDS):
@@ -446,7 +485,7 @@ def _query_once(q: str, tag: str):
         return n, shot or "", ""
     except Exception as e:
         try:
-            shot = shot or browser.shot(page, f"{tag}_opencorp")
+            shot = shot or _shot_result(page, tag)
         except Exception:
             shot = ""
         return None, shot or "", f"OpenCorporates 访问失败: {e}"
