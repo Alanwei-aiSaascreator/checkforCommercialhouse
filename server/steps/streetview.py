@@ -289,20 +289,32 @@ def _usable_street_image(path: str) -> bool:
 
 
 def _crop_clean(path: str) -> str:
-    """裁掉街景截图里的所有 UI：左侧地址栏、小地图、Google 水印、分享/关闭按钮，
-    只保留画面中央的建筑物区域（SOP：截图不得包含网页元素和地址信息）。"""
+    """裁掉街景 UI，并自动把裁切框对准建筑带（不是固定 y 范围）。
+
+    旧框 y:90-760 把下半屏整条马路都裁进去，导出图主体变成天空+马路+电线杆。
+    建筑立面在图像里垂直边缘最密集：按行统计 x:450-1400 的横向灰度差，
+    取 420px 窗口内边缘能量最大的一段作为建筑带，自动避开上方天空和下方路面。"""
     try:
+        import numpy as np
         from PIL import Image
 
         img = Image.open(path)
         w, h = img.size
-        # 1440x900 视口下，全景图区域约 x:408-1440、UI 集中在四边
-        # 取中央安全区：x 680-1270、y 90-760，避开左侧栏(0-408)、
-        # 小地图(左下 ~x650)、Google 标识(底部)、分享按钮(右上)
-        box = (min(680, w - 200), 90, min(1270, w), min(760, h))
-        if box[2] <= box[0] or box[3] <= box[1]:
+        sx, sy = w / 1440.0, h / 900.0
+        x0, x1 = int(450 * sx), int(1400 * sx)
+        win = int(420 * sy)
+        if x1 <= x0 or win >= h - 80:
             return path
-        img.crop(box).save(path)
+        gray = np.asarray(img.convert("L").crop((x0, 0, x1, h)), dtype=np.float32)
+        energy = np.abs(np.diff(gray, axis=1)).mean(axis=1)
+        sums = np.convolve(energy, np.ones(win), mode="valid")
+        ys = np.arange(len(sums))
+        lo, hi = int(60 * sy), h - win - int(60 * sy)
+        ok = (ys >= lo) & (ys <= hi)
+        if not ok.any():
+            return path
+        y0 = int(ys[ok][np.argmax(sums[ok])])
+        img.crop((x0, y0, x1, y0 + win)).save(path)
     except Exception:
         pass
     return path
@@ -342,12 +354,12 @@ def _activate_panorama(page) -> None:
 
 def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
     """多朝向采集街景：cbp=12,<heading> 旋转全景（0/90/180/270°），
-    保证至少有一张正对目标建筑，图像去重后最多保留 max_views 张。
+    按垂直边缘能量自动裁到建筑带，再由视觉模型挑建筑占比最高的视角。
 
-    SOP 步骤3：单朝向常被树/邻楼遮挡（AI 只看到局部红砖墙误判 suspect），
-    多朝向是"拖动屏幕找建筑"的自动化等价物。"""
+    旧逻辑"凑够 max_views 张就停"会把只拍到马路/天空的朝向直接当展示图；
+    现在四个朝向全部采集、去重，再挑最优，失败则回退到按顺序取。"""
     lat, lon = coords
-    shots = []
+    candidates = []
     for heading in (0, 90, 180, 270):
         url = (f"https://www.google.com/maps/@?layer=c&cbll={lat},{lon}"
                f"&cbp=12,{heading},0,0,0")
@@ -376,17 +388,23 @@ def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
         if not _usable_street_image(s):
             continue
         # 去重：与已有视角几乎同画面则跳过
-        if any(_img_diff(s, t) < 8.0 for t in shots):
+        if any(_img_diff(s, t) < 8.0 for t in candidates):
             try:
                 from pathlib import Path
                 Path(s).unlink(missing_ok=True)
             except Exception:
                 pass
             continue
-        shots.append(s)
-        if len(shots) >= max_views:
-            break
-    return shots
+        candidates.append(s)
+
+    if not candidates:
+        return []
+    if len(candidates) <= max_views:
+        return candidates
+    picked = deepseek_client.pick_best_streetviews(candidates, limit=max_views)
+    if picked:
+        return [candidates[i - 1] for i in picked]
+    return candidates[:max_views]
 
 
 # 对外别名：pipeline 在预筛阶段先抓照片，步骤3 直接复用（免重复开详情页）

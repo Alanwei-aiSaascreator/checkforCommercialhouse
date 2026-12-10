@@ -155,6 +155,49 @@ def check_office_photos(image_paths: list) -> dict:
     return result
 
 
+_PICK_VIEW_PROMPT = """你是商业地产照片筛选员。下面是一处美国商业房源的 4 张 Google 街景，朝向不同。
+请挑出最能看清【目标建筑本身】的照片：建筑占比大、主体居中、清晰、无大面积天空/马路/空地/停车位。
+只输出 JSON，不要多余文字：
+{"best": [1, 2], "reason": "一句话中文理由"}
+其中 best 是照片序号（从 1 开始），按质量从好到差排序，数量不超过要求数量。"""
+
+
+def pick_best_streetviews(image_paths: list, limit: int = 1) -> list:
+    """从多朝向街景里挑建筑占比最高、最清晰的一张或几张（1-based 序号）。
+
+    接在街景采集之后、DeepSeek 外观对比之前：固定四朝向里常有马路/天空/空地
+    占满的画面，直接按顺序取前两张会把这种废图当展示图。失败时返回空列表，
+    调用方回退到原来的「按顺序取」。"""
+    if not config.DEEPSEEK_API_KEY or not image_paths:
+        return []
+    content = [{"type": "text", "text": _PICK_VIEW_PROMPT}]
+    for i, p in enumerate(image_paths[:4], 1):
+        try:
+            url = _data_url(p)
+        except Exception:
+            continue
+        content.append({"type": "text", "text": f"（第 {i} 张街景）"})
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    if len(content) == 1:
+        return []
+    try:
+        text = _chat_content(content, 800)
+        result = _extract_json(text)
+        picked = []
+        for raw in result.get("best") or []:
+            try:
+                idx = int(raw)
+            except Exception:
+                continue
+            if 1 <= idx <= len(image_paths) and idx not in picked:
+                picked.append(idx)
+            if len(picked) >= limit:
+                break
+        return picked
+    except Exception:
+        return []
+
+
 def _post_chat(payload: dict, headers: dict, proxies):
     """POST chat/completions。429（每分钟请求数/token 限额）按 Retry-After 退避重试，
     最多 3 次——不加这个，限流会被上层当成"AI 判定失败"，好地址被误淘汰。"""
