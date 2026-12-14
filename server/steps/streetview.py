@@ -276,14 +276,19 @@ def _geocode(address: str):
 
 
 def _usable_street_image(path: str) -> bool:
-    """过滤 Google 街景尚未渲染完成时产生的黑屏/空白截图。"""
+    """过滤 Google 街景尚未渲染完成时的黑屏、**白屏**和纯色空图。
+
+    旧判定只看均值和亮点比例：WebGL 没画出来时 Chrome 截到纯白
+    (mean=255, stddev=0) 也会通过，最后导出白图当房源照片。
+    正常街景灰度标准差约 50，白屏/黑屏为 0，这里要求 > 12 且均值不顶格。"""
     try:
         from PIL import Image, ImageStat
         img = Image.open(path).convert("L")
         small = img.resize((64, 64))
-        mean = ImageStat.Stat(small).mean[0]
+        stat = ImageStat.Stat(small)
+        mean, stddev = stat.mean[0], stat.stddev[0]
         bright = sum(1 for px in small.getdata() if px > 18) / 4096
-        return mean > 12 and bright > 0.08
+        return 12 < mean < 245 and stddev > 12 and bright > 0.08
     except Exception:
         return False
 
@@ -352,36 +357,87 @@ def _activate_panorama(page) -> None:
         page.wait_for_timeout(2500)
 
 
-def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
-    """多朝向采集街景：cbp=12,<heading> 旋转全景（0/90/180/270°），
-    按垂直边缘能量自动裁到建筑带，再由视觉模型挑建筑占比最高的视角。
+_GOOGLE_LOCK = threading.Lock()
+_GOOGLE_LAST = 0.0
+_GOOGLE_MIN_GAP = 1.5      # 秒；6 工人同时打 Google 容易触发 recaptcha，做全局平滑
 
-    旧逻辑"凑够 max_views 张就停"会把只拍到马路/天空的朝向直接当展示图；
-    现在四个朝向全部采集、去重，再挑最优，失败则回退到按顺序取。"""
+
+def _google_throttle() -> None:
+    """所有工人共用的 Google Maps 请求最小间隔（不持锁 sleep，避免排队堵死）。"""
+    global _GOOGLE_LAST
+    with _GOOGLE_LOCK:
+        last = _GOOGLE_LAST
+    wait = _GOOGLE_MIN_GAP - (time.time() - last)
+    if wait > 0:
+        time.sleep(wait)
+    with _GOOGLE_LOCK:
+        _GOOGLE_LAST = time.time()
+
+
+def _google_blocked(page) -> bool:
+    """Google 反爬验证页：检测到就立刻放弃本次街景，不再空等/重试。
+
+    实测出口 IP 被限流时 Google 返回近乎纯白的 reCAPTCHA 页
+    ('I'm not a robot' / 'unusual traffic')，旧逻辑只判黑屏，会把它
+    当有效图或连等 3s+6s 重试，单条步骤3白耗几十秒还导出白图。"""
+    try:
+        text = (page.evaluate("() => document.body.innerText || ''") or "").lower()
+    except Exception:
+        return False
+    return any(w in text for w in (
+        "i'm not a robot", "unusual traffic", "recaptcha",
+        "our systems have detected unusual traffic",
+    ))
+
+
+_HEADINGS = (0, 180)      #  opposed directions, fast path; see _capture_street_views docstring
+
+
+def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
+    """采集两个相反朝向（0°/180°）：按垂直边缘能量裁到建筑带，
+    再由视觉模型从两张里挑建筑占比更高的一张。
+
+    2026-12-14 回退到 2 个朝向：之前为挑最优改成四朝向全采，
+    单条步骤3从约 60 秒涨到 117~147 秒（用户截图实证），
+    6 个工人同时在步骤4排队，整体吞吐反而更差。保留建筑带裁切和挑图，
+    只把朝向数降回来；确需四朝向时把 _HEADINGS 改成 (0,90,180,270)。"""
     lat, lon = coords
     candidates = []
-    for heading in (0, 90, 180, 270):
+    for heading in _HEADINGS:
+        _google_throttle()
         url = (f"https://www.google.com/maps/@?layer=c&cbll={lat},{lon}"
                f"&cbp=12,{heading},0,0,0")
         try:
             _goto_retry(page, url, timeout=45000, wait=8000)
+            if _google_blocked(page):
+                print("[Google Maps] 出口 IP 触发 reCAPTCHA，跳过本次街景（不空等重试）", flush=True)
+                break
             _activate_panorama(page)
         except Exception:
             continue
         s = shot(page, f"{tag}_maps") or ""
         if not s:
             continue
+        if _google_blocked(page):
+            print("[Google Maps] 截图时为 reCAPTCHA 页，跳过本次街景", flush=True)
+            break
         if not _usable_street_image(s):
             # Google 全景画布可能尚未完成绘制（慢代理下瓦片加载要更久），
-            # 分两轮等待重拍，黑屏不送给 AI。
-            ok = False
+            # 分两轮等待重拍，黑屏/白屏不送给 AI。
+            ok, blocked = False, False
             for extra in (3000, 6000):
                 page.wait_for_timeout(extra)
                 retry = shot(page, f"{tag}_maps_retry") or ""
+                if retry and _google_blocked(page):
+                    print("[Google Maps] 重试时为 reCAPTCHA 页，停止重试", flush=True)
+                    blocked = True
+                    break
                 if retry and _usable_street_image(retry):
                     s = retry
                     ok = True
                     break
+            if blocked:
+                break
             if not ok:
                 continue
         s = _crop_clean(s)
