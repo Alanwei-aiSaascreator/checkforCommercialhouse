@@ -1,6 +1,7 @@
 """步骤3：Google Maps 街景 + DeepSeek 视觉模型对比建筑外观（全自动）。"""
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -390,20 +391,57 @@ def _google_blocked(page) -> bool:
     ))
 
 
-_HEADINGS = (0, 180)      #  opposed directions, fast path; see _capture_street_views docstring
+def _bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """从街景拍摄点 (lat1,lon1) 指向房源坐标 (lat2,lon2) 的方位角（0=北，顺时针）。"""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    x = math.sin(dl) * math.cos(p2)
+    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(x, y)) + 360) % 360
+
+
+def _building_heading(page, coords) -> float | None:
+    """问 Google Maps 页面自己的 StreetViewService：最近的拍摄点在哪。
+
+    拿到拍摄点坐标后，用房源坐标算方位角，直接一次导航正对建筑；
+    不用四朝向乱碰，也不用额外 AI 挑图（那次 DeepSeek 调用要几十秒）。
+    任何异常都返回 None，调用方回退到 0/180 两朝向。"""
+    try:
+        lat, lon = float(coords[0]), float(coords[1])
+        pano = page.evaluate("""([lat, lon]) => new Promise(resolve => {
+            try {
+                const svc = new google.maps.StreetViewService();
+                svc.getPanorama({location: new google.maps.LatLng(lat, lon), radius: 120},
+                    data => {
+                        const ll = data && data.location && data.location.latLng;
+                        resolve(ll ? [ll.lat(), ll.lng()] : null);
+                    });
+            } catch (e) { resolve(null); }
+            setTimeout(() => resolve(null), 8000);
+        })""", [lat, lon])
+        if pano and len(pano) == 2:
+            return _bearing(float(pano[0]), float(pano[1]), lat, lon)
+    except Exception:
+        pass
+    return None
+
+
+_HEADINGS = (0, 180)      #  fallback directions when Google pano metadata unavailable
 
 
 def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
-    """采集两个相反朝向（0°/180°）：按垂直边缘能量裁到建筑带，
-    再由视觉模型从两张里挑建筑占比更高的一张。
+    """最多两次导航：先开 0° 让页面加载 google.maps，用它自己的
+    StreetViewService 查最近拍摄点，算出正对房源的方位角，第二次直接转过去；
+    查不到时第二次用 180° 兜底。裁切仍按垂直边缘能量对准建筑带。
 
-    2026-12-14 回退到 2 个朝向：之前为挑最优改成四朝向全采，
-    单条步骤3从约 60 秒涨到 117~147 秒（用户截图实证），
-    6 个工人同时在步骤4排队，整体吞吐反而更差。保留建筑带裁切和挑图，
-    只把朝向数降回来；确需四朝向时把 _HEADINGS 改成 (0,90,180,270)。"""
+    2026-12-14 提速：四朝向全采 + DeepSeek 二次挑图让单条步骤3涨到
+    117~147 秒（用户截图实证）。现在砍掉额外 AI 调用，最多两次导航，
+    展示图优先用正对建筑的视角。"""
     lat, lon = coords
-    candidates = []
-    for heading in _HEADINGS:
+    headings = [0]
+    target = None
+    candidates = []          # [(heading, path), ...]
+    for heading in headings:
         _google_throttle()
         url = (f"https://www.google.com/maps/@?layer=c&cbll={lat},{lon}"
                f"&cbp=12,{heading},0,0,0")
@@ -413,6 +451,12 @@ def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
                 print("[Google Maps] 出口 IP 触发 reCAPTCHA，跳过本次街景（不空等重试）", flush=True)
                 break
             _activate_panorama(page)
+            if heading == 0:
+                # 页面已经加载了 google.maps：问它最近街景拍摄点在哪，
+                # 算出正对房源的方位角，第二次导航直接转过去（不再瞎碰四朝向、
+                # 也不再额外调用 DeepSeek 挑图）。失败则退回相反方向兜底。
+                target = _building_heading(page, coords)
+                headings.append(round(target) % 360 if target is not None else 180)
         except Exception:
             continue
         s = shot(page, f"{tag}_maps") or ""
@@ -444,23 +488,21 @@ def _capture_street_views(page, coords, tag: str, max_views: int = 2) -> list:
         if not _usable_street_image(s):
             continue
         # 去重：与已有视角几乎同画面则跳过
-        if any(_img_diff(s, t) < 8.0 for t in candidates):
+        if any(_img_diff(s, t) < 8.0 for _, t in candidates):
             try:
                 from pathlib import Path
                 Path(s).unlink(missing_ok=True)
             except Exception:
                 pass
             continue
-        candidates.append(s)
+        candidates.append((heading, s))
 
     if not candidates:
         return []
-    if len(candidates) <= max_views:
-        return candidates
-    picked = deepseek_client.pick_best_streetviews(candidates, limit=max_views)
-    if picked:
-        return [candidates[i - 1] for i in picked]
-    return candidates[:max_views]
+    if target is not None:
+        # 正对建筑的视角排第一：check_street_view 用第一张当展示图
+        candidates.sort(key=lambda item: 0 if abs(((item[0] - target + 180) % 360) - 180) < 15 else 1)
+    return [p for _, p in candidates[:max_views]]
 
 
 # 对外别名：pipeline 在预筛阶段先抓照片，步骤3 直接复用（免重复开详情页）
