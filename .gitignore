@@ -2,6 +2,10 @@
 # 其中 data/config.json 含 Smarty、DeepSeek 密钥与代理地址，绝不能入库
 data/
 
+# 设备三配置包：真实密钥文件只留本地，仓库只放 template
+deploy_device3/config.json
+deploy_device3/setup_env.ps1
+
 # Python
 .venv/
 __pycache__/
