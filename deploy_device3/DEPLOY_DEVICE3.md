@@ -78,7 +78,18 @@ powershell -ExecutionPolicy Bypass -File .\deploy_device3\setup_env.ps1
 | `HUNTER_API_KEY` / `APOLLO_API_KEY` | 空 | 邮箱反查未启用 |
 | `EMAIL_ENRICH_ENABLED` / `EMAIL_ENRICH_MIN_CONF` | `1` / `50` | |
 
-### 2.3 不需要 key 的外部依赖
+### 2.3 一键修复（推荐，替代 2.1/2.2 手工操作）
+
+把真实 `config.json` 放到设备三任意路径后，在项目根目录运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy_device3\fix_device3.ps1
+```
+
+脚本会要求输入真实 config.json 路径和本机代理端口，随后自动写 `data/config.json`、
+设置全部环境变量并重启服务。此脚本不含任何密钥，可入库。
+
+### 2.4 不需要 key 的外部依赖
 
 - **Google Maps**：浏览器直接访问，无 API key；依赖代理和系统 Chrome。出口 IP 被 Google 标成 `unusual traffic` 会触发 reCAPTCHA，换节点或等待冷却。
 - **OpenCorporates**：免 key；靠浏览器验证页 + 全局串行 + 熔断。
