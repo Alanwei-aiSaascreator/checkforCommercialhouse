@@ -18,19 +18,12 @@
 import re
 
 from .. import browser
-from . import paginate
-from .loopnet import _parse_area, monthly_price
+from . import listing_access, paginate
+from .loopnet import _parse_area, _parse_price, monthly_price
 
 _BASE = "https://www.cityfeet.com"
 DETAIL_IS_PRICE_SOURCE = True
 PAGE_OK_SIGNAL = True      # 当前页从 <title> 的 "- Page N -" 读，越界时回落第 1 页
-# 主配置带着 Crexi 登录态，也因此被 Akamai 记住：实测 CityFeet 对主配置直接
-# Access Denied，全新配置 200。免登录数据源统一走独立配置目录。
-_PROFILE = "chrome_profile_feeds"
-
-_BLOCK_KEYWORDS = ("access denied", "are you a robot", "unusual traffic", "captcha",
-                   "verify you are human", "too many requests", "just a moment",
-                   "security verification", "checking your browser")
 
 _PTYPE = "office"          # office / industrial / retail / flex
 
@@ -75,70 +68,40 @@ def _list_url(city: str, page: int) -> str:
 
 
 _CITY_LINE = re.compile(r"^(.+?),\s*([A-Z]{2})\s+(\d{5})")
-_PRICE_LINE = re.compile(r"\$[\d,.]+\s*(?:-\s*\$?[\d,.]+\s*)?(?:USD)?\s*/?\s*(?:SF/?)?"
-                         r"(?:YEAR|YR|MO|MONTH)?", re.I)
-_SIZE = re.compile(r"([\d,]+)\s*(?:-\s*([\d,]+))?\s*SF", re.I)
 
 
 def _parse_card(text: str) -> dict:
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    street, addr, price, area = "", "", "", ""
+    addr = ""
     for i, ln in enumerate(lines):
-        if not addr and _CITY_LINE.match(ln) and i > 0:
-            street = lines[i - 1]
-            addr = f"{street}, {ln}"
-            continue
-        if not price:
-            m = _PRICE_LINE.search(ln)
-            if m and "$" in ln:
-                price = m.group(0).strip()
-                continue
-        if not area and "SF" in ln.upper() and "CONTIGUOUS" not in ln.upper():
-            m = _SIZE.search(ln)
-            if m:
-                area = (m.group(1) or "").replace(",", "")
+        if _CITY_LINE.match(ln) and i > 0:
+            addr = f"{lines[i - 1]}, {ln}"
+            break
+    price = _parse_price(text)
     undisclosed = "rate upon request" in (text or "").lower() or not price
     return {"address": re.sub(r"\s+", " ", addr).strip(" |,"), "price": price,
-            "area": area, "undisclosed": undisclosed}
+            "area": _parse_area(text), "undisclosed": undisclosed}
 
 
 def _monthly_from_text(text: str):
-    """详情页 "$938 - $1,500 USD/MO" → 138?? 取区间下限；没有 MO 单位返回 None。"""
-    for m in re.finditer(r"\$\s*[\d,]+(?:\.\d+)?\s*(?:-\s*\$?\s*[\d,]+(?:\.\d+)?)?"
-                         r"\s*USD\s*/\s*MO", text or "", re.I):
-        nums = re.findall(r"[\d,]+(?:\.\d+)?", m.group(0))
-        vals = []
-        for n in nums:
-            try:
-                vals.append(float(n.replace(",", "")))
-            except ValueError:
-                pass
-        if vals:
-            return min(vals), m.group(0).strip()
-    return None, ""
+    """保留原始报价。范围、起价、多个金额或单价均不能直接当成月租。"""
+    price = _parse_price(text)
+    return monthly_price(price), price
 
 
 def _spaces_from_rows(rows: list) -> list:
-    """tr 行 → [{name,size,rate,monthly}]。行例：[1st Floor Ste 12, Office, 1,500 SF, $12.00 USD/SF/YR]"""
+    """同一行对应一个套间。保留有歧义的行，防止回退到整栋价格。"""
     out = []
-    for r in rows or []:
-        name = r[0]
-        size = ""
-        rate = ""
-        for c in r[1:]:
-            if not size and re.search(r"([\d,]+)\s*SF", c, re.I):
-                m = re.search(r"([\d,]+)\s*SF", c, re.I)
-                size = m.group(1).replace(",", "")
-            elif not rate and "$" in c:
-                rate = c.strip()
-            elif not rate and "request" in c.lower():
-                rate = ""
-        if not size:
+    for row in rows or []:
+        if len(row) < 2:
             continue
-        monthly = None
-        if rate:
-            monthly = monthly_price(rate, size)
-        out.append({"name": name, "size": size, "rate": rate, "monthly": monthly})
+        detail = "\n".join(row[1:])
+        if not re.search(r"\d[\d,.]*\s*(?:SF|sq\.?\s*ft)\b", detail, re.I):
+            continue
+        size = _parse_area(detail)
+        rate = _parse_price(detail)
+        out.append({"name": row[0], "size": size, "rate": rate,
+                    "monthly": monthly_price(rate, size) if size else None})
     return out
 
 
@@ -159,24 +122,13 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
                       limit: int = 30, tag: str = "search", page: int = 1) -> dict:
     page_no = max(int(page or 1), 1)
     url = _list_url(city, page_no)
-    shot = ""
-    cards: list = []
-    pg = browser.new_page_in(_PROFILE)
+    pg = None
     try:
-        browser.goto_retry(pg, url, timeout=60000, wait=2000)
-        for _ in range(10):
-            try:
-                cards = pg.evaluate(_CARDS_JS) or []
-            except Exception:
-                cards = []          # 首次打开配置目录时页面还在跳转，evaluate 会中断
-            if cards:
-                break
-            pg.wait_for_timeout(1500)
-        shot = browser.shot(pg, f"{tag}_cityfeet")
-        try:
-            low = (pg.evaluate("() => document.body.innerText") or "").lower()
-        except Exception:
-            low = ""
+        pg = browser.new_listing_page()
+        cards, meta = listing_access.search_page(pg, "CityFeet", url, _CARDS_JS,
+                                                 f"{tag}_cityfeet")
+        if not cards:
+            return meta
         # 分页条最大页码（?pgnum=N）。读不到会返回 0 → pipeline 会退化为逐页探测
         try:
             total = int(pg.evaluate(_PAGES_JS) or 0)
@@ -195,23 +147,11 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         if page_no > 1 and cur and cur != page_no:
             r = paginate.out_of_range(page_no, cur)
             r["message"] = f"CityFeet 第 {page_no} 页超出末页（站点回落到第 {cur} 页）"
-            r["screenshot"] = shot
+            r.update(meta)
             r["total_pages"] = total      # 分页条是准的，直接把真值带给上层
             return r
-        if any(k in low for k in _BLOCK_KEYWORDS):
-            return {"status": "fail",
-                    "message": "CityFeet 拦截（验证码/限流）：请稍后重试或换节点",
-                    "candidates": [], "screenshot": shot, "total_pages": 0}
-        if not cards:
-            not_found = ("404" in (pg.url or "")) or ("page not found" in low)
-            return {"status": "warn",
-                    "message": (f"CityFeet 第 {page_no} 页无候选"
-                                f"（{city} 可能没有该类型房源，或已超出末页）"),
-                    "candidates": [], "screenshot": shot, "total_pages": 0,
-                    "not_found": not_found or page_no > 1}
     except Exception as e:
-        return {"status": "fail", "message": f"CityFeet 访问失败: {str(e)[:80]}",
-                "candidates": [], "screenshot": shot, "total_pages": 0}
+        return listing_access.navigation_error("CityFeet", e)
     finally:
         browser.safe_close(pg)
 
@@ -243,7 +183,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
            f"（{city} {_PTYPE} 出租；价格以详情页为准）"
            if candidates else f"CityFeet 第 {page_no} 页未解析到候选")
     return {"status": "pass" if candidates else "warn", "message": msg,
-            "candidates": candidates, "screenshot": shot, "total_pages": total,
+            "candidates": candidates, **meta, "total_pages": total,
             "page_ok": True}
 
 
@@ -253,33 +193,35 @@ def fetch_broker_info(listing_url: str) -> dict:
             "spaces": [], "photo_urls": []}
     if not listing_url:
         return info
-    pg = browser.new_page_in(_PROFILE)
+    pg = None
     try:
-        browser.goto_retry(pg, listing_url, timeout=60000, wait=1500)
+        pg = browser.new_listing_page()
+        response = browser.goto_retry(pg, listing_url, timeout=20000, wait=1500, retries=0,
+                                      return_response=True)
+        status = response.status if response else None
+        error = listing_access.check_access("CityFeet", status, "", "")
+        if error:
+            return {**info, **error, "http_status": status}
         data = {}
         for _ in range(8):
+            if browser.stop_requested():
+                return info
             data = pg.evaluate(_DETAIL_JS) or {}
             if (data.get("rows") or []) or data.get("body"):
                 break
             pg.wait_for_timeout(1000)
         body = data.get("body") or ""
-        monthly, price_txt = _monthly_from_text(body)
+        error = listing_access.check_access("CityFeet", status, pg.title(), body)
+        if error:
+            return {**info, **error, "http_status": status}
+        _, info["price"] = _monthly_from_text(body)
         info["spaces"] = _spaces_from_rows(data.get("rows") or [])
-        if monthly is not None:
-            info["price"] = price_txt
-        else:
-            m = re.search(r"\$[\d,.]+\s*(?:-\s*\$?[\d,.]+\s*)?(?:USD)?\s*/?\s*SF\s*/?\s*YR",
-                          body, re.I)
-            if m:
-                info["price"] = m.group(0).strip()
+        info["area"] = _parse_area(body, labeled_only=True)
         info["phone"] = (data.get("tel") or "").strip()
         info["email"] = (data.get("mail") or "").strip()
         info["agent"] = _agent_from_body(body)
-        m = re.search(r"Total Building Size\s*:?\s*([\d,]+)\s*SF", body, re.I)
-        if m:
-            info["area"] = m.group(1).replace(",", "")
-    except Exception:
-        pass
+    except Exception as e:
+        return {**info, **listing_access.navigation_error("CityFeet", e)}
     finally:
         browser.safe_close(pg)
     return info
@@ -293,6 +235,8 @@ def candidates_from_urls(urls: list) -> dict:
         if not u:
             continue
         info = fetch_broker_info(u)
+        if info.get("blocked"):
+            return {**info, "candidates": out}
         if not info.get("price") and not info.get("agent"):
             continue
         out.append({"address": "", "price": info.get("price", ""), "agent": info.get("agent", ""),

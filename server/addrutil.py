@@ -9,6 +9,21 @@
 """
 import re
 
+CITY_STATE_ZIP = re.compile(
+    r"(?:^|,\s*)([A-Za-z][A-Za-z .’'-]*),\s*([A-Za-z]{2})(?:\s+(\d{5}(?:-\d{4})?))?(?:,\s*USA)?\s*$", re.I)
+
+
+def _city_key(city: str) -> str:
+    return " ".join((city or "").casefold().replace(".", "").replace("’", "'").split())
+
+
+def matches_location(address: str, city: str, state: str) -> bool:
+    """只匹配末尾城市和州，允许街区、ZIP+4 和美国地址末尾的 USA。"""
+    match = CITY_STATE_ZIP.search(address or "")
+    return bool(match and (not state or match[2].casefold() == state.strip().casefold())
+                and (not city or _city_key(match[1]) == _city_key(city)))
+
+
 # 连续重复的单词/号码："Road Road"、"415 415"、"Ste Ste"
 _DUP_WORD = re.compile(r"\b([A-Za-z0-9#]+)\s+\1\b", re.I)
 # 连续重复的两词短语："Long Point Long Point"

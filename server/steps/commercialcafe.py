@@ -12,11 +12,13 @@
         3 spaces available / 2,933 - 4,836 SF
   * 详情页套间块：
         Suite 107 / Space Type / Office / Lease Rate / $26.00/SF/YR / Total Space / 4,836 SF
-  * 经纪人：Contacts 后两行（姓名 + 公司），**没有电话**（表单询价）
+  * 经纪人：仅使用当前房源公开的联系人信息，只有询价表单时不填电话或邮箱。
 """
 import re
+from urllib.parse import unquote, urlsplit
 
 from .. import browser
+from .crexi import _plausible_rate
 from .loopnet import monthly_price
 
 _BASE = "https://www.commercialcafe.com"
@@ -44,11 +46,12 @@ _CARDS_JS = r"""
         let el = a, best = "";
         for (let i = 0; i < 6 && el; i++) {
             el = el.parentElement;
+            if (!el || [...el.querySelectorAll("a[href*='/commercial-property/']")]
+                    .some(other => other.href.split("?")[0] !== href)) break;
             const t = el ? (el.innerText || "") : "";
             if (t.length > best.length && t.length < 700) best = t;
         }
         out.push({url: href, text: best.slice(0, 500)});
-        if (out.length >= 40) break;
     }
     return out;
 }
@@ -56,10 +59,22 @@ _CARDS_JS = r"""
 
 _DETAIL_JS = r"""
 () => {
-    const body = document.body.innerText || "";
-    return {body: body.slice(0, 8000),
-            tel: "",
-            mail: ""};
+    const root = document.querySelector("main") || document.body;
+    const contacts = [];
+    // 保持每位经纪人的姓名、公司、电话和邮箱在同一张卡内。
+    const selector = '[itemtype$="/Person"], .broker, .agent, .contact-card, ' +
+        '[class*="broker-card"], [class*="agent-card"], [class*="contact-person"], ' +
+        '[class*="broker-info"], [class*="broker-contact"], [class*="contact-card"]';
+    for (const card of root.querySelectorAll(selector)) {
+        if (!card.getClientRects().length || card.closest('footer, nav, [class*="related"], [class*="similar"], [class*="nearby"]')) continue;
+        const names = card.querySelectorAll('[itemprop="name"], .contact-name, .agent-name, .broker-name, [class$="__name"]');
+        if (names.length !== 1) continue;
+        const links = [...card.querySelectorAll('a[href^="mailto:" i],a[href^="tel:" i]')]
+            .filter(a => a.getClientRects().length && !/[*•]|support|customer service/i.test(a.innerText))
+            .map(a => a.getAttribute("href"));
+        if (links.length) contacts.push({name: names[0].innerText, links});
+    }
+    return {body: root.innerText || "", contacts};
 }
 """
 
@@ -120,68 +135,135 @@ _PAGES_JS = r"""
 """
 
 
-_ADDR_RE = re.compile(r"(.+?),\s*([A-Za-z .]+),\s*([A-Z]{2})\s*$")
-_PRICE_RE = re.compile(r"\$[\d,.]+\s*(?:-\s*\$?[\d,.]+\s*)?(?:/SF/(?:YR|MO)|/MO|/YR)", re.I)
-_SIZE_RE = re.compile(r"([\d,]+)\s*(?:-\s*([\d,]+))?\s*SF")
+_ADDR_RE = re.compile(r"^\d[\w.-]*\s+.+?,\s*[A-Za-z .’'-]+,\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?$", re.I)
+_NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+_SF = r"(?:SF|sq\.?\s*ft\.?|square\s*(?:feet|foot))"
+_PRICE_RE = re.compile(
+    rf"\$\s*({_NUM}(?:\.\d+)?)\s*/\s*(?:({_SF})\s*/\s*)?"
+    r"(YR|MO|YEAR|MONTH|MONTHLY|ANNUAL)\b(?!\s*/)", re.I)
+_SIZE_RE = re.compile(rf"(?<![\d.,$])({_NUM})\s*{_SF}\b", re.I)
+_RANGE = re.compile(r"(?:\d|SF|YR|MO)\s*(?:[-–—]|\bto\b)\s*\$?\d|\b(?:from|up to|starting at)\s+\$?\d", re.I)
+_NEGATIVE = re.compile(rf"[-−]\s*(?:\$|{_NUM}\s*{_SF}\b)", re.I)
+_BY_SEAT = re.compile(r"(?:\bper\b|/)\s*(?:person|desk|seat|work\s*station|member|user)s?\b", re.I)
+_NON_RENT = re.compile(
+    r"\b(?:CAM|common area maintenance|parking|operating (?:costs?|expenses?)|"
+    r"security deposit|taxes|insurance|service fees?|additional rent|electricity|utilities|"
+    r"supplemental rent|janitorial)\b", re.I)
+_NON_SPACE = re.compile(r"\b(?:property|building|lot|land) size\b", re.I)
+_SUITE = re.compile(
+    r"^(?:(?:suite|ste\.?|unit|space)(?:\s+|#|(?=\d))#?\s*"
+    r"(?!(?:types?|available|size|use|details|number|rental|rate|status|plan)\b)[\w-]+|"
+    r"#\w+|\d+(?:st|nd|rd|th) floor|floor\s+\d+|(?:ground|lower|upper)\s+floor)\b", re.I)
+_UNAVAILABLE = re.compile(
+    r"(?im)^\s*(?:status\s*:?\s*)?(?:leased|unavailable|not available|occupied|withdrawn)\b")
+_END = re.compile(
+    r"^(?:property (?:information|details|size|overview)|location|contacts\b|contact listing broker|"
+    r"nearby (?:listings|properties)|similar (?:listings|properties)|frequently asked questions)\b", re.I)
+
+
+def _terms(text: str) -> tuple[str, str, bool]:
+    """只有唯一且单位明确的报价和面积才可用于换算，区间端点不拼成一套房。"""
+    prices, sizes = set(), set()
+    uncertain = bool(re.search(r"\$[^\n]*(?:\+|\band up\b|\bor more\b|\bstarting\b)", text, re.I)
+                     or _UNAVAILABLE.search(text))
+    # 站点会把字段名和值拆成相邻两行，也可能在同一行显示。
+    skip_value = None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if skip_value:
+            skip, skip_value = skip_value, None
+            if skip.match(line):
+                continue
+        if _NON_SPACE.search(line):
+            skip_value = None if _SIZE_RE.search(line) else _SIZE_RE
+            continue
+        if _NON_RENT.search(line):
+            skip_value = None if "$" in line else _PRICE_RE
+            continue
+        if _NEGATIVE.search(line) or _BY_SEAT.search(line):
+            uncertain = True
+            continue
+        if (_RANGE.search(line) and ("$" in line or _SIZE_RE.search(line))) or re.search(
+                r"\b(?:[2-9]|\d{2,})\s+spaces?\s+available\b", line, re.I):
+            uncertain = True
+            continue
+        quotes = list(_PRICE_RE.finditer(line))
+        if line.count("$") > len(quotes):
+            uncertain = True
+        for m in quotes:
+            amount, sf, period = m.groups()
+            if float(amount.replace(",", "")) > 0:
+                unit = "MO" if period.upper().startswith("MO") else "YR"
+                prices.add("$" + amount + ("/SF/" if sf else "/") + unit)
+            else:
+                uncertain = True
+        for raw in _SIZE_RE.findall(line):
+            size = raw.replace(",", "")
+            if int(size) > 0:
+                sizes.add(size)
+    price = next(iter(prices)) if len(prices) == 1 else ""
+    area = next(iter(sizes)) if len(sizes) == 1 else ""
+    suspect_rate = ("/SF/" in price and not _plausible_rate(price)) or bool(
+        price and re.search(r"\b(?:contact for pricing|upon request|call for price)\b", text, re.I))
+    return price, area, uncertain or suspect_rate or len(prices) > 1 or len(sizes) > 1
+
+
+def _address(text: str) -> str:
+    prev = ""
+    for ln in text.splitlines():
+        addr = re.sub(r",\s*USA$", "", re.sub(r"\s+", " ", ln).strip(" |,"), flags=re.I)
+        if prev and re.fullmatch(r"[A-Za-z .’'-]+,\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?", addr, re.I):
+            if _ADDR_RE.fullmatch(f"{prev}, {addr}") and not re.search(r"\$|\b(?:SF|spaces?|sqft)\b", prev, re.I):
+                return f"{prev}, {addr}"
+        if _ADDR_RE.fullmatch(addr):
+            return addr
+        if addr:
+            prev = addr
+    return ""
 
 
 def _parse_card(text: str) -> dict:
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    addr = price = area = ""
-    for i, ln in enumerate(lines):
-        if not addr and re.search(r",\s*[A-Z]{2}\s*(\d{5})?$", ln) and "," in ln:
-            addr = ln
-            continue
-        if not price and ("$" in ln or "contact for pricing" in ln.lower()):
-            m = _PRICE_RE.search(ln)
-            price = m.group(0) if m else ("" if "contact" in ln.lower() else "")
-            continue
-        if not area and "SF" in ln.upper():
-            m = _SIZE_RE.search(ln)
-            if m:
-                area = (m.group(1) or "").replace(",", "")
+    text = text or ""
+    price, area, uncertain = _terms(text)
     undisclosed = "contact for pricing" in (text or "").lower() or not price
-    return {"address": re.sub(r"\s+", " ", addr).strip(" |,"),
-            "price": price, "area": area, "undisclosed": undisclosed}
+    return {"address": _address(text), "price": price, "area": area,
+            "price_uncertain": uncertain or undisclosed or not area,
+            "undisclosed": undisclosed}
 
 
 def _spaces_from_body(body: str) -> list:
     """套间块：Suite 107 / Lease Rate / $26.00/SF/YR / Total Space / 4,836 SF"""
     out = []
-    lines = [ln.strip() for ln in (body or "").splitlines()]
+    lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
     for i, ln in enumerate(lines):
-        if not re.match(r"^(suite|ste|unit|space)\b", ln, re.I):
+        if not _SUITE.match(ln):
             continue
-        # "Space Type" / "Spaces Available" 是字段标题，不是套间名
-        if re.match(r"^(space types?|spaces? available)", ln, re.I):
-            continue
-        name = ln
-        rate = size = ""
-        for nxt in lines[i + 1:i + 12]:
-            if not rate:
-                m = _PRICE_RE.search(nxt)
-                if m:
-                    rate = m.group(0).strip()
-                    continue
-            if not size:
-                m = _SIZE_RE.search(nxt)
-                if m and re.search(r"sf", nxt, re.I):
-                    size = (m.group(1) or "").replace(",", "")
-            if rate and size:
+        block = [ln]
+        for j in range(i + 1, len(lines)):
+            nxt = lines[j]
+            if _SUITE.match(nxt) or _END.match(nxt):
                 break
-        if not size:
+            block.append(nxt)
+        terms = "\n".join(block)
+        if _UNAVAILABLE.search(terms):
             continue
-        monthly = monthly_price(rate, size) if rate else None
-        out.append({"name": name, "size": size, "rate": rate, "monthly": monthly})
+        rate, size, uncertain = _terms(terms)
+        if not (rate or size or uncertain):
+            continue
+        monthly = monthly_price(rate, size) if rate and not uncertain else None
+        out.append({"name": ln, "size": size, "rate": rate, "monthly": monthly,
+                    "price_uncertain": uncertain})
     return out
 
 
 def _agent_from_body(body: str) -> str:
     """Contacts 区块取姓名 + 公司；跳过 Location / POI / Property 这些标签行
     （实测直接取 i+1/i+2 会得到「Location（POI）」这种脏结果）。"""
-    junk = re.compile(r"^(location|poi|property information|property|property type|contacts?|"
-                      r"contact listing broker|for lease|space|spaces|suite|see details|"
-                      r"contact|ebrochure|\$)", re.I)
+    junk = re.compile(r"^(?:location|poi|property|contacts?|for lease|spaces?|suite|see details|"
+                      r"ebrochure|first name|last name|email|phone|view|show|call|send|"
+                      r"request|message|support|customer service|commercialcafe|commercialsearch)\b", re.I)
     lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
     # "Contact Listing Broker" 区块最可靠（后面紧跟姓名 + 公司）；
     # 退回 "Contacts"（列表页详情里也有一处）
@@ -189,19 +271,80 @@ def _agent_from_body(body: str) -> str:
         for i, ln in enumerate(lines):
             if ln.lower().strip(":") != anchor:
                 continue
-            for j in range(i + 1, min(i + 6, len(lines))):
-                name = lines[j]
-                if junk.match(name) or len(name) < 3:
-                    continue
+            if i + 1 >= len(lines):
+                continue
+            name = lines[i + 1]
+            if junk.match(name) or not _person(name):
+                continue
+            company = lines[i + 2] if i + 2 < len(lines) else ""
+            if junk.match(company) or re.search(r"[@$*]|\d{3}|https?://", company):
                 company = ""
-                for k in range(j + 1, min(j + 3, len(lines))):
-                    cand = lines[k]
-                    if junk.match(cand) or re.search(r"first name|email|phone", cand, re.I):
-                        break
-                    company = cand
-                    break
-                return f"{name}（{company}）" if company else name
+            return f"{name}（{company}）" if company else name
     return ""
+
+
+def _person(name: str) -> bool:
+    return bool(re.fullmatch(r"[^\W\d_][^\d_@*$:\n]{1,70}", name) and
+                not re.search(r"\b(?:support|customer service|help desk|commercialcafe|commercialsearch|contact us|leasing office)\b", name, re.I))
+
+
+def _broker_fields(body: str, contacts: list) -> dict:
+    """只接受同一姓名卡片中的可见链接。拒绝掩码、平台邮箱及多值歧义。"""
+    agent = _agent_from_body(body)
+    if "（" in agent:
+        name, company = agent[:-1].split("（", 1)
+        if any((c.get("name") or "").strip().casefold() == company.casefold() for c in contacts):
+            agent = name  # 两位经纪人相邻时，第二个人名不是第一人的公司。
+    fields = {"agent": agent, "phone": "", "email": ""}
+    for card in contacts:
+        name = (card.get("name") or "").strip()
+        if not _person(name) or (agent and name.casefold() != agent.split("（")[0].casefold()):
+            continue
+        phones, emails = set(), set()
+        for href in card.get("links") or []:
+            scheme, _, value = href.partition(":")
+            value = unquote(value.split("?")[0]).strip()
+            if scheme.lower() == "tel" and re.fullmatch(r"[+()\d. -]+", value):
+                digits = re.sub(r"\D", "", value)
+                if re.fullmatch(r"1?[2-9]\d{2}[2-9]\d{6}", digits) and len(set(digits[-10:])) > 1:
+                    phones.add(value)
+            if scheme.lower() == "mailto" and re.fullmatch(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", value, re.I):
+                if not re.search(r"^(?:support|noreply|no-reply|help|customerservice)@|@(?:[\w.-]+\.)?(?:commercialcafe|commercialsearch|yardi)\.com$", value, re.I):
+                    emails.add(value)
+        fields["agent"] = agent or name
+        if len(phones) == 1:
+            fields["phone"] = phones.pop()
+        if len(emails) == 1:
+            fields["email"] = emails.pop()
+        break
+    return fields
+
+
+def _detail_fields(data: dict) -> dict:
+    # 相关推荐、页脚里的其他房源不能补当前地址、租金、套间或联系人。
+    raw = data.get("body") or ""
+    body = re.split(r"(?im)^\s*(?:nearby (?:listings|properties)|similar (?:listings|properties)|"
+                    r"other properties|you may also like)\b", raw, maxsplit=1)[0]
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    contacts = data.get("contacts") or []
+    if body != raw:
+        # DOM 可能也把推荐房源的卡片交给解析器，姓名必须出现在截断前。
+        contacts = [c for c in contacts if (c.get("name") or "").strip() in lines]
+    first = next((i for i, ln in enumerate(lines) if _SUITE.match(ln)), len(lines))
+    header = "\n".join(lines[:first])
+    # Property Size 属于整栋楼。只从明确的出租字段获取报价和可租面积。
+    fields = re.findall(r"(?im)^(?:for lease|lease rate|rental rate|total space|available space|space available)"
+                        r"\b[ \t:|]*(?:\n)?([^\n]+)", header)
+    price, area, uncertain = _terms("\n".join(fields))
+    spaces = _spaces_from_body(body)
+    multiple = re.search(r"\b(?:[2-9]|\d{2,})\s+spaces?\s+available\b", header, re.I)
+    uncertain = bool(uncertain or multiple or _BY_SEAT.search(header) or _UNAVAILABLE.search(header)
+                     or first < len(lines) or not (price and area))
+    if not uncertain:
+        spaces = [{"name": "整租", "size": area, "rate": price, "monthly": monthly_price(price, area)}]
+    return {"address": _address(header), "price": price, "area": area,
+            "price_uncertain": uncertain, "spaces": spaces,
+            **_broker_fields(body, contacts)}
 
 
 def _wait_challenge(pg, tries: int = 10) -> None:
@@ -242,7 +385,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             if cards:
                 break
             pg.wait_for_timeout(3000)
-        shot = browser.shot(pg, f"{tag}_commercialcafe")
+        shot = browser.shot(pg, f"{tag}_{site.lower()}")
         try:
             low = (pg.evaluate("() => document.body.innerText") or "").lower()
         except Exception:
@@ -298,8 +441,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             continue
         seen.add(key)
         candidates.append({
-            "address": addr, "price": parsed["price"], "agent": "", "phone": "",
-            "email": "", "area": parsed["area"], "undisclosed": parsed["undisclosed"],
+            **parsed, "agent": "", "phone": "", "email": "",
             "listing_url": c.get("url", ""), "spaces": [],
         })
         if len(candidates) >= limit:
@@ -312,7 +454,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
             "page_ok": True}
 
 
-def fetch_broker_info(listing_url: str) -> dict:
+def fetch_broker_info(listing_url: str, *, parse_detail=None) -> dict:
     info = {"price": "", "agent": "", "phone": "", "email": "", "area": "",
             "spaces": [], "photo_urls": []}
     if not listing_url:
@@ -321,22 +463,27 @@ def fetch_broker_info(listing_url: str) -> dict:
     try:
         browser.goto_retry(pg, listing_url, timeout=60000, wait=1500)
         _wait_challenge(pg)
-        body = ""
+        path = urlsplit(listing_url).path.rstrip("/")
+        if isinstance(pg.url, str) and (
+            urlsplit(pg.url).path.rstrip("/") != path or
+            (urlsplit(pg.url).hostname or "").removeprefix("www.") !=
+            (urlsplit(listing_url).hostname or "").removeprefix("www.")
+        ):
+            info["gone"] = True
+            return info
         for _ in range(6):
-            body = pg.evaluate("() => document.body.innerText") or ""
-            if "spaces available" in body.lower() or "for lease" in body.lower():
+            data = pg.evaluate(_DETAIL_JS) or {}
+            body = data.get("body") or ""
+            if parse_detail:
+                expected = re.search(r"(?im)^\s*Space Available For Lease\s+(\d+)\s*$", body)
+                if expected and len(re.findall(r"(?im)^\s*Total Space Available\s*$", body)) >= int(expected[1]):
+                    break
+            elif "spaces available" in body.lower() or "for lease" in body.lower():
                 break
             pg.wait_for_timeout(1500)
-        info["spaces"] = _spaces_from_body(body)
-        info["agent"] = _agent_from_body(body)
-        m = re.search(r"(?:For Lease|Lease Rate)\s*\n*\s*(\$[\d,.]+\s*/SF/(?:YR|MO))", body, re.I)
-        if not m:
-            m = re.search(r"(\$[\d,.]+\s*(?:-\s*\$?[\d,.]+\s*)?/SF/(?:YR|MO))", body, re.I)
-        if m:
-            info["price"] = m.group(1).strip()
-        m = re.search(r"Property Size\s*\n*\s*([\d,]+)\s*SF", body, re.I)
-        if m:
-            info["area"] = m.group(1).replace(",", "")
+        if not body.strip() or any(k in body.lower() for k in _BLOCK_KEYWORDS):
+            return {**info, "blocked": True}
+        info.update((parse_detail or _detail_fields)(data))
         try:
             info["photo_urls"] = pg.evaluate(
                 "() => [...new Set([...document.querySelectorAll('img')].map(i=>i.currentSrc||i.src)"
@@ -344,24 +491,22 @@ def fetch_broker_info(listing_url: str) -> dict:
         except Exception:
             pass
     except Exception:
-        pass
+        info["status"] = "fail"
     finally:
         browser.safe_close(pg)
     return info
 
 
-def candidates_from_urls(urls: list) -> dict:
+def candidates_from_urls(urls: list, *, fetch=None) -> dict:
     out = []
     for u in urls or []:
         u = (u or "").strip()
         if not u:
             continue
-        info = fetch_broker_info(u)
-        if not info.get("price") and not info.get("agent"):
+        info = (fetch or fetch_broker_info)(u)
+        if not info.get("address"):
             continue
-        out.append({"address": "", "price": info.get("price", ""), "agent": info.get("agent", ""),
-                    "phone": info.get("phone", ""), "email": info.get("email", ""),
-                    "area": info.get("area", ""), "undisclosed": False,
-                    "listing_url": u, "spaces": info.get("spaces") or []})
+        disclosed = info.get("price") or any(s.get("monthly") for s in info.get("spaces", []))
+        out.append({**info, "undisclosed": not disclosed, "listing_url": u})
     return {"status": "pass" if out else "warn",
             "message": f"手动链接解析出 {len(out)} 个候选", "candidates": out, "screenshot": ""}

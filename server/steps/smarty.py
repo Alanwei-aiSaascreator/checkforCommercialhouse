@@ -258,17 +258,16 @@ def standardize_address(address: str, tag: str = "smarty") -> dict:
         r = _smarty_query(address)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 402:
-            detail = (e.response.text or "").strip()[:300]
             return {"status": "quota", "standard": "", "cached": False,
-                    "message": f"Smarty 返回 402（账号订阅/额度不可用）：{detail}"}
+                    "message": "Smarty 返回 402（账号订阅/额度不可用）"}
         if e.response.status_code == 401:
             return {"status": "suspect", "standard": "", "cached": False,
                     "message": "Smarty 认证失败（401），请检查密钥"}
         return {"status": "suspect", "standard": "", "cached": False,
-                "message": f"Smarty API 请求失败: {e}"}
+                "message": f"Smarty API 请求失败（HTTP {e.response.status_code}）"}
     except Exception as e:
         return {"status": "suspect", "standard": "", "cached": False,
-                "message": f"Smarty API 请求异常: {e}"}
+                "message": f"Smarty API 请求异常（{type(e).__name__}）"}
 
     store.quota_incr()
     if not r:
@@ -351,10 +350,10 @@ def verify_address(address: str, tag: str = "smarty") -> dict:
             return {"status": "quota", "message": _quota_message(),
                     "screenshot": "", "standard_address": ""}
         return {"status": "suspect", "screenshot": "", "standard_address": "",
-                "message": f"Smarty API 请求失败: {e}"}
+                "message": f"Smarty API 请求失败（HTTP {e.response.status_code}）"}
     except Exception as e:
         return {"status": "suspect", "screenshot": "", "standard_address": "",
-                "message": f"Smarty API 请求异常: {e}"}
+                "message": f"Smarty API 请求异常（{type(e).__name__}）"}
 
     store.quota_incr()
 
@@ -664,7 +663,7 @@ def web_mine_suites(address: str, max_suites: int = 6, timeout: int = 90) -> lis
             calls = 0
             err = ""
     except Exception as e:
-        _web_mine_last_error = f"{type(e).__name__}: {e}"
+        _web_mine_last_error = f"挖号通道异常（{type(e).__name__}）"
         return out[:max_suites]
 
     if out:

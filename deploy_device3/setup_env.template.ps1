@@ -9,11 +9,11 @@ $vals = @{
     SMARTY_AUTH_ID         = 'REPLACE_WITH_SMARTY_AUTH_ID'
     SMARTY_AUTH_TOKEN      = 'REPLACE_WITH_SMARTY_AUTH_TOKEN'
     SMARTY_DAILY_LIMIT     = '1000000'
-    SMARTY_DEMO_KEY        = '21102174564513388'
+    SMARTY_DEMO_KEY        = ''
     SMARTY_DEMO_MINE       = '1'
 
     DEEPSEEK_API_KEY       = 'REPLACE_WITH_DEEPSEEK_API_KEY'
-    DEEPSEEK_BASE_URL      = 'https://cephalon.cloud/user-center/v1'
+    DEEPSEEK_BASE_URL      = 'REPLACE_WITH_DEEPSEEK_BASE_URL'
     DEEPSEEK_VISION_MODEL  = 'deepseek-v4.1-flash'
 
     OPENCORPORATES_LIMIT   = '5'
@@ -28,7 +28,11 @@ $vals = @{
     EMAIL_ENRICH_MIN_CONF  = '50'
 }
 
+if ($vals.Values -match 'REPLACE_WITH_') {
+    throw 'Fill in the local setup_env.ps1 placeholders before running.'
+}
 foreach ($k in $vals.Keys) {
+    if ($k -eq 'SMARTY_DEMO_KEY' -and -not $vals[$k]) { continue }
     [Environment]::SetEnvironmentVariable($k, [string]$vals[$k], 'User')
     Set-Item -Path "Env:$k" -Value ([string]$vals[$k]) -ErrorAction SilentlyContinue
     Write-Output ("set " + $k)

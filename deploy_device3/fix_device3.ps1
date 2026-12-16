@@ -24,6 +24,9 @@ if ($raw -match 'REPLACE_WITH_') {
 }
 
 $cfg = $raw | ConvertFrom-Json
+if ($cfg.deepseek_base_url -match 'REPLACE_WITH_' -or $cfg.deepseek_api_key -match 'REPLACE_WITH_') {
+    throw 'DeepSeek 配置仍含占位符，请先填写本地配置。'
+}
 if (-not $cfg.proxy_url -or $cfg.proxy_url -match 'REPLACE_WITH_PROXY_PORT') {
     $port = Read-Host '请输入设备三本机代理端口（例如 7890）'
     $cfg.proxy_url = "http://127.0.0.1:$port"
@@ -32,14 +35,14 @@ if (-not $cfg.proxy_url -or $cfg.proxy_url -match 'REPLACE_WITH_PROXY_PORT') {
 # 写回无 BOM UTF-8：Python 的 json.load(encoding='utf-8') 读不了 BOM
 $json = $cfg | ConvertTo-Json -Depth 6
 [System.IO.File]::WriteAllText($cfgPath, $json, (New-Object System.Text.UTF8Encoding($false)))
-Write-Output "[OK] $cfgPath 已更新，proxy_url=$($cfg.proxy_url)"
+Write-Output "[OK] $cfgPath 已更新"
 
 $envMap = @{
     PROXY_URL             = [string]$cfg.proxy_url
     SMARTY_AUTH_ID        = [string]$cfg.smarty_auth_id
     SMARTY_AUTH_TOKEN     = [string]$cfg.smarty_auth_token
     SMARTY_DAILY_LIMIT    = '1000000'
-    SMARTY_DEMO_KEY       = '21102174564513388'
+    SMARTY_DEMO_KEY       = [string]$cfg.smarty_demo_key
     SMARTY_DEMO_MINE      = '1'
     DEEPSEEK_API_KEY      = [string]$cfg.deepseek_api_key
     DEEPSEEK_BASE_URL     = [string]$cfg.deepseek_base_url
@@ -55,6 +58,7 @@ $envMap = @{
     EMAIL_ENRICH_MIN_CONF = '50'
 }
 foreach ($k in $envMap.Keys) {
+    if ($k -eq 'SMARTY_DEMO_KEY' -and -not $envMap[$k]) { continue }
     [Environment]::SetEnvironmentVariable($k, $envMap[$k], 'User')
     Set-Item -Path "Env:$k" -Value $envMap[$k] -ErrorAction SilentlyContinue
 }

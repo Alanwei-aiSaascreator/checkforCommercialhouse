@@ -51,7 +51,7 @@ def index():
 
 _EDITABLE_FIELDS = ("address", "price", "area", "agent", "phone", "email",
                     "listing_url", "conclusion", "notes", "reviewed")
-_CONCLUSIONS = ("通过", "不通过", "待人工", "核查中")
+_CONCLUSIONS = ("通过", "不通过", "待人工", "待核查", "待重试", "核查中")
 
 
 @app.get("/api/records")
@@ -660,7 +660,7 @@ def api_export(conclusion: str = "通过", sheet: str = "", source: str = "",
             physical = picked
         else:
             scope = id_scope.strip() or conclusion
-            if scope not in ("通过", "不通过", "待人工", "核查中", "all"):
+            if scope not in (*_CONCLUSIONS, "all"):
                 scope = ""
             if scope and scope != "all":
                 physical = store.resolve_record_ids(ids, conclusion=scope)

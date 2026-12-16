@@ -307,7 +307,9 @@
           <select id="recFilter" style="padding:6px 8px;font-size:13px;border:1px solid var(--border-strong);border-radius:8px">
             <option value="通过" selected>通过（成功档案）</option>
             <option value="">全部结论</option>
-            <option value="不通过">不通过（失败档案）</option>
+            <option value="不通过">不通过</option>
+            <option value="待重试">待重试（核查未完成）</option>
+            <option value="待核查">待核查（报价信息不足）</option>
             <option value="待人工">待人工</option>
             <option value="核查中">核查中（任务正在处理）</option>
           </select>
@@ -363,7 +365,7 @@
         <div class="field" style="grid-column:1/-1"><label>网址（房源链接 LoopNet / Crexi）</label><input id="mUrl"></div>
         <div class="field"><label>结论</label>
           <select id="mConclusion" style="width:100%;padding:10px 12px;font-size:14px;border:1px solid var(--border-strong);border-radius:8px">
-            <option>待人工</option><option>通过</option><option>不通过</option><option>核查中</option>
+            <option>待人工</option><option>通过</option><option>不通过</option><option>待核查</option><option>待重试</option><option>核查中</option>
           </select></div>
         <div class="field"><label>已复核</label>
           <select id="mReviewed" style="width:100%;padding:10px 12px;font-size:14px;border:1px solid var(--border-strong);border-radius:8px">
@@ -1051,6 +1053,8 @@ function renderRecStats(s, matched, shown) {
                  ["通过", "通过", s["通过"] || 0, "pass"],
                  ["不通过", "不通过", s["不通过"] || 0, "fail"],
                  ["待人工", "待人工", s["待人工"] || 0, "pend"],
+                 ["待重试", "待重试", s["待重试"] || 0, "pend"],
+                 ["待核查", "待核查", s["待核查"] || 0, "pend"],
                  ["核查中", "核查中", s["核查中"] || 0, "run"]];
   box.innerHTML = items.map(([v, label, n, cls]) =>
       `<button class="rec-stat ${cls}${cur === v ? " on" : ""}" data-f="${v}">` +
@@ -1143,10 +1147,14 @@ async function loadRecords(reset = true) {
       <td class="wrap w-price">${esc(r.price || "—")}</td>
       <td style="white-space:nowrap">${esc(r.area || "—")}</td>
       <td class="steps record-details">
+        ${r.price_history?.length ? `<details><summary>历次核查（${r.price_history.length}）</summary>
+          ${r.price_history.slice().reverse().map(old => `<div>${esc((old.created_at || "").replace("T", " "))}　${esc(old.source)}　${esc(old.conclusion)}
+            <br>${esc(old.address)}　${esc(old.price || "")}<br>${esc(old.notes || old.step1 || "")}</div>`).join("")}
+        </details>` : ""}
         ${[["步骤1",r.step1],["步骤2",r.step2],["步骤3",r.step3],["步骤4",r.step4]].filter(x => x[1]).map(x => `<details><summary>${x[0]}</summary><div>${esc(x[1])}</div></details>`).join("")}
       </td>
       <td><span class="${badge}">${esc(r.conclusion)}</span>${r.reviewed ? `<div class="review-tag">已人工复核</div>` : ""}${r.notes ? `<details class="record-details"><summary>查看备注</summary><div>${esc(r.notes)}</div></details>` : ""}</td>
-      <td>${shots}<button class="btn sm gray" style="margin-top:5px" onclick="openReview(${r.id})">查看对比图片</button>${r.conclusion === "待人工" ? `<button class="btn sm" style="margin-top:5px" onclick="openReview(${r.id})">人工复核</button>` : ""}${r.conclusion === "通过" && !(r.step3 && r.step4) ? `<button class="btn sm" style="margin-top:5px" onclick="startRecheck34(${r.id})">进入步骤3/4</button>` : ""}</td>
+      <td>${shots}<button class="btn sm gray" style="margin-top:5px" onclick="openReview(${r.id})">查看对比图片</button>${r.conclusion === "待人工" ? `<button class="btn sm" style="margin-top:5px" onclick="openReview(${r.id})">人工复核</button>` : ""}${(r.conclusion === "通过" && !(r.step3 && r.step4)) || r.retry34 ? `<button class="btn sm" style="margin-top:5px" onclick="startRecheck34(${r.id})">进入步骤3/4</button>` : ""}</td>
       <td style="white-space:nowrap">
         <button class="btn sm gray" onclick="exportOne(${r.id})">导出</button>
         <button class="btn sm gray" style="margin-top:4px" onclick="openRecModal(${r.id})">编辑</button>
@@ -1296,6 +1304,7 @@ async function pollRecheck(id) {
     if (!r) return;
     let msg = `补充核查完成：\n步骤3：${r.step3 || "—"}\n步骤4：${r.step4 || "—"}`;
     if (r.conclusion === "待人工") msg += "\n\n补充核查发现异常，该记录已退回待人工，请重新复核";
+    if (r.conclusion === "待重试") msg += "\n\n补充核查未完成，可在记录中重试步骤3/4。";
     alert(msg);
   }, 5000);
 }

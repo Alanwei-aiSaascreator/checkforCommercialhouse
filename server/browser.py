@@ -574,12 +574,21 @@ def _launch_kw(background=False, **extra):
     return kw
 
 
-def new_page_in(profile_name: str):
+def new_listing_page():
+    """LoopNet 和 CityFeet 使用项目独立的 Edge 会话，不读取个人浏览器数据。"""
+    try:
+        return new_page_in("edge_profile_listings", standard_edge=True)
+    except Exception as exc:
+        # 仅浏览器未安装时兼容原有部署。站点返回拒绝时不更换浏览器重试。
+        if "distribution 'msedge' is not found" not in str(exc).lower():
+            raise
+        return new_page_in("chrome_profile_feeds")
+
+
+def new_page_in(profile_name: str, *, standard_edge: bool = False):
     """在**指定配置目录**里开一个标签页（同线程可并存多个 Chrome 进程）。
 
-    为什么需要：主配置 data/chrome_profile 带着 Crexi 登录态，但也因此被
-    Akamai 记住（实测 CityFeet 对主配置直接返回 Access Denied，而全新配置
-    正常 200）。所以免登录的数据源用独立配置（chrome_profile_feeds）。
+    主配置 data/chrome_profile 带着 Crexi 登录态，其他数据源另用项目配置。
     同一 user-data-dir 不能被两个 Chrome 打开，因此每个配置目录单独一套。
     """
     st = _state()
@@ -593,7 +602,8 @@ def new_page_in(profile_name: str):
         try:
             ctx.pages                  # 连接已断会抛
             page = ctx.new_page()      # 驱动被 stop 会抛 Event loop is closed
-            block_translate(page)
+            if not standard_edge:
+                block_translate(page)
             extra[profile_name] = ctx
             return page
         except Exception:
@@ -604,6 +614,15 @@ def new_page_in(profile_name: str):
     # 走到这里：没有缓存 / 缓存已死 → 重建（驱动也可能已被 _reset 停掉）
     # 工人命名空间：feeds 等配置目录也按工人隔离（_w2 → chrome_profile_feeds_w2）
     d = config.CHROME_PROFILE_DIR.parent / (profile_name + (getattr(_tls, "ns", "") or ""))
+    if standard_edge:
+        # 使用浏览器默认页面行为。只设置语言、后台窗口位置和项目显式配置的代理。
+        kw = dict(channel="msedge", headless=False, viewport=VIEWPORT, locale="en-US", timeout=20000,
+                  args=["--window-position=-32000,-32000", "--start-minimized"])
+        if config.PROXY_URL:
+            kw["proxy"] = {"server": config.PROXY_URL}
+        ctx = st.pw.chromium.launch_persistent_context(str(d), **kw)
+        extra[profile_name] = ctx
+        return ctx.new_page()
     last = None
     for attempt in range(2):
         if st.pw is None:
@@ -839,7 +858,7 @@ def safe_close(page) -> None:
         pass
 
 
-def shot(page, tag: str) -> str:
+def shot(page, tag: str, *, pending_fonts: bool = False) -> str:
     """整页截图到 data/screenshots/{tag}_{ms}.png，失败返回空串。
     毫秒时间戳：多朝向连拍时避免同秒同名互相覆盖。
     失败必须打日志（2026-12-01：另一台设备步骤4截图成片缺失却无任何线索，
@@ -847,7 +866,17 @@ def shot(page, tag: str) -> str:
     try:
         from pathlib import Path
         p = Path(config.SHOTS_DIR) / f"{tag}_{int(time.time() * 1000)}.png"
-        page.screenshot(path=str(p), full_page=False, timeout=20000)
+        if pending_fonts and page.evaluate("() => document.fonts?.status") == "loading":
+            # CityFeet 的第三方字体可能长时间未完成。直接截取当前可见视口。
+            import base64
+            session = page.context.new_cdp_session(page)
+            try:
+                data = session.send("Page.captureScreenshot", {"format": "png"})
+                p.write_bytes(base64.b64decode(data["data"]))
+            finally:
+                session.detach()
+        else:
+            page.screenshot(path=str(p), full_page=False, timeout=20000)
         return str(p)
     except Exception as e:
         print(f"[截图失败] {tag}: {type(e).__name__}: {e}", flush=True)
@@ -855,9 +884,7 @@ def shot(page, tag: str) -> str:
 
 
 # 全局任务终止信号：可中断长 sleep、让浏览器操作快速失败。
-# 根因：loopnet 反爬冷却 _cool_down(180) / _throttle(90s) 是纯 Python time.sleep，
-# 杀掉浏览器也打断不了它，终止时会被卡 3 分钟。置位后 interruptible_sleep 立即返回、
-# goto_retry 立即抛异常，工人线程几秒内退出。
+# 长时间的请求间隔使用 interruptible_sleep，收到停止信号立即返回。
 _stop_event = threading.Event()
 
 
@@ -881,20 +908,25 @@ def interruptible_sleep(seconds: float) -> None:
         _stop_event.wait(seconds)
 
 
-def goto_retry(page, url: str, timeout: int = 45000, wait: int = 4000, retries: int = 2):
+def goto_retry(page, url: str, timeout: int = 45000, wait: int = 4000, retries: int = 2,
+               *, return_response: bool = False, wait_until: str = "domcontentloaded"):
     """带重试的导航：反爬/网络抖动时多试几次，成功后静置 wait 毫秒等渲染。
     任务终止后立即抛异常，不再把时间耗在无意义的重试上。"""
     last_exc = None
-    for _ in range(retries + 1):
+    for attempt in range(retries + 1):
         if stop_requested():
             raise RuntimeError("任务已终止，导航中止")
         try:
-            page.goto(url, timeout=timeout, wait_until="domcontentloaded")
-            page.wait_for_timeout(wait)
-            return page
+            response = page.goto(url, timeout=timeout, wait_until=wait_until)
+            if return_response and stop_requested():
+                raise RuntimeError("任务已终止，导航中止")
+            if wait and not (return_response and response and response.status >= 400):
+                page.wait_for_timeout(wait)
+            return response if return_response else page
         except Exception as e:
             last_exc = e
             if stop_requested():
                 raise
-            time.sleep(2)
+            if attempt < retries:
+                interruptible_sleep(2)
     raise last_exc

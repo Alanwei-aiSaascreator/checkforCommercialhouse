@@ -31,7 +31,7 @@ def check_proxy() -> None:
         show("代理 / 出口 IP", r.status_code == 200,
              f"HTTP {r.status_code}, {d.get('ip', '?')} {d.get('org', '')}")
     except Exception as e:
-        show("代理 / 出口 IP", False, f"{type(e).__name__}: {e}")
+        show("代理 / 出口 IP", False, type(e).__name__)
 
 
 def check_deepseek() -> None:
@@ -50,9 +50,9 @@ def check_deepseek() -> None:
         if r.status_code == 200:
             text = ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         show("DeepSeek 中转", r.status_code == 200,
-             f"HTTP {r.status_code}, model={config.DEEPSEEK_VISION_MODEL}, reply={text[:30]!r}")
+             f"HTTP {r.status_code}, model={config.DEEPSEEK_VISION_MODEL}, response={bool(text)}")
     except Exception as e:
-        show("DeepSeek 中转", False, f"{type(e).__name__}: {e}")
+        show("DeepSeek 中转", False, type(e).__name__)
 
 
 def check_smarty() -> None:
@@ -68,9 +68,9 @@ def check_smarty() -> None:
                     "state": "DC", "candidates": 1},
         )
         show("Smarty US Street", r.status_code == 200,
-             f"HTTP {r.status_code}" + ("" if r.status_code == 200 else f", body={r.text[:80]}"))
+             f"HTTP {r.status_code}")
     except Exception as e:
-        show("Smarty US Street", False, f"{type(e).__name__}: {e}")
+        show("Smarty US Street", False, type(e).__name__)
 
 
 def check_site(name: str, url: str) -> None:
@@ -78,15 +78,15 @@ def check_site(name: str, url: str) -> None:
         r = client().get(url)
         show(name, r.status_code == 200, f"HTTP {r.status_code}")
     except Exception as e:
-        show(name, False, f"{type(e).__name__}: {e}")
+        show(name, False, type(e).__name__)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--smarty", action="store_true", help="真实调用一次 Smarty（消耗 1 次额度）")
     args = ap.parse_args()
-    print(f"PROXY_URL={config.PROXY_URL or '(none)'}")
-    print(f"DEEPSEEK_BASE_URL={config.DEEPSEEK_BASE_URL}")
+    print("PROXY_URL:", "已配置" if config.PROXY_URL else "未配置")
+    print("DEEPSEEK_BASE_URL:", "已配置" if config.DEEPSEEK_BASE_URL else "未配置")
     print(f"DEEPSEEK_VISION_MODEL={config.DEEPSEEK_VISION_MODEL}\n")
     check_proxy()
     check_deepseek()

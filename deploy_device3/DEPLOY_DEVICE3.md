@@ -38,14 +38,15 @@ copy deploy_device3\config.json data\config.json
 
 仓库里只保留 `config.template.json` 占位模板；**真实 `config.json` 已从 GitHub 排除**，
 需要从本机 `deploy_device3\config.json`（已填好 Smarty / DeepSeek 密钥）通过安全渠道复制到设备三。
-代理端口不同时只改 `proxy_url`：
+只在本地副本中填写密钥和服务地址。中转地址应与密钥匹配，代理端口按设备配置。
 
 ```json
 {
   "smarty_auth_id": "见本地真实 config.json",
   "smarty_auth_token": "见本地真实 config.json",
+  "smarty_demo_key": "",
   "deepseek_api_key": "见本地真实 config.json",
-  "deepseek_base_url": "https://cephalon.cloud/user-center/v1",
+  "deepseek_base_url": "REPLACE_WITH_DEEPSEEK_BASE_URL",
   "deepseek_model": "deepseek-v4.1-flash",
   "proxy_url": "http://127.0.0.1:REPLACE_WITH_PROXY_PORT",
   "hunter_api_key": "",
@@ -59,17 +60,17 @@ copy deploy_device3\config.json data\config.json
 powershell -ExecutionPolicy Bypass -File .\deploy_device3\setup_env.ps1
 ```
 
-`setup_env.ps1` 同样不入库；仓库只有 `setup_env.template.ps1`，把真实值填进去后另存为
-`setup_env.ps1` 再运行。脚本写入用户级环境变量，包含：
+`setup_env.ps1` 同样不入库；仓库只有 `setup_env.template.ps1`，先将模板复制为
+`setup_env.ps1`，只在副本中填写真实值后运行。脚本写入用户级环境变量，包含：
 
 | 变量 | 值 | 说明 |
 |---|---|---|
 | `SMARTY_AUTH_ID` / `SMARTY_AUTH_TOKEN` | 见本地真实 config.json | Smarty US Street Address API |
 | `SMARTY_DAILY_LIMIT` | `1000000` | 程序内部计数上限；**真实额度以 Smarty 账户为准**，记得关自动续购 |
-| `SMARTY_DEMO_KEY` | `21102174564513388` | 挖房号用的官网 demo key（代码内置同值） |
+| `SMARTY_DEMO_KEY` | 选填 | 从环境变量或本地 `smarty_demo_key` 读取，未配置时跳过演示通道 |
 | `SMARTY_DEMO_MINE` | `1` | 开启 demo 通道；设 `0` 关闭 |
 | `DEEPSEEK_API_KEY` | 见本地真实 config.json | 中转密钥 |
-| `DEEPSEEK_BASE_URL` | `https://cephalon.cloud/user-center/v1` | |
+| `DEEPSEEK_BASE_URL` | 见本地配置 | 与密钥配套的 API 基础地址 |
 | `DEEPSEEK_VISION_MODEL` | `deepseek-v4.1-flash` | 视觉模型 |
 | `PROXY_URL` | `http://127.0.0.1:REPLACE_WITH_PROXY_PORT` | 端口按设备三改 |
 | `OPENCORPORATES_LIMIT` | `5` | 同址公司数 ≤5 通过 |

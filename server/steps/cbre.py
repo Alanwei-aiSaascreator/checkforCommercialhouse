@@ -19,14 +19,18 @@
 地址里的州/城市与请求一致，不匹配的卡片直接丢弃，避免把外州房源混进任务。
 """
 import re
+from urllib.parse import quote, urlsplit
 
 from .. import browser
+from ..addrutil import CITY_STATE_ZIP as _CITY_STATE, matches_location
+from . import commercialcafe
 from .loopnet import monthly_price
 
 _BASE = "https://www.cbre.com"
 # 详情页是唯一可信的价格口径：列表卡片只给「区域/楼栋级」的 $/sqft/mo，
 # 真正的可租面积与套间在详情页的 Spaces Available 表里（实测 21976）。
 DETAIL_IS_PRICE_SOURCE = True
+SEQUENTIAL_PAGES = True
 _PROFILE = "chrome_profile_feeds"
 
 _BLOCK_KEYWORDS = ("access denied", "are you a robot", "captcha", "verify you are human",
@@ -49,10 +53,16 @@ _CARDS_JS = r"""
             "a.cbre-c-pl-property-card-link, a[href*='/commercial-space/details/'],"
             + " a[href*='/properties-for-lease/'][href*='/details/']")) {
         const href = a.getAttribute("href") || "";
-        if (!/details\//i.test(href)) continue;
-        const card = a.closest("[class*='CoveoResult']") || a.parentElement || a;
-        add(new URL(href, location.origin).href, card.innerText);
-        if (out.length >= 60) break;
+        if (!/details\//i.test(href) || a.origin !== location.origin) continue;
+        let card = a.closest("[class*='CoveoResult']") || a.parentElement || a;
+        // CoveoResultList 也会匹配上述选择器，不能把相邻物业的字段拼进来。
+        while (card !== a && [...card.querySelectorAll("a[href*='/details/']")]
+               .some(other => other.pathname !== a.pathname)) {
+            let child = a;
+            while (child.parentElement !== card) child = child.parentElement;
+            card = child;
+        }
+        add(a.origin + a.pathname, card.innerText);
     }
     if (out.length) return out;
     // 兜底：没有卡片链接时退回纯文本（新配置/降级页面可能只剩文本）
@@ -65,14 +75,14 @@ _CARDS_JS = r"""
         if (seen.has(key)) continue;
         seen.add(key);
         out.push({url: "", text: t.slice(0, 400)});
-        if (out.length >= 60) break;
     }
     return out;
 }
 """
 
 # 卡片/详情页就绪判定（用于「纯文字页面」自愈：资源被拦时 reload 一次即正常）
-_LIST_READY = "() => document.querySelectorAll(\"a.cbre-c-pl-property-card-link\").length > 0"
+_EMPTY = re.compile(r"\b(?:no matching results|no (?:results|properties) found|"
+                    r"there are no results which match your criteria)\b|^\s*(?:no|0) results\s*$", re.I | re.M)
 
 
 def _list_ready_js(state: str) -> str:
@@ -85,6 +95,7 @@ def _list_ready_js(state: str) -> str:
     """
     st = re.sub(r"[^A-Za-z]", "", state or "")
     return ("() => {"
+            "if (/No matching results|No results found|No properties found|^(?:No|0) results$/im.test(document.body.innerText)) return true;"
             "const lease = document.querySelector('#pl-facet-select-transactiontype-isLetting');"
             "if (lease && !lease.checked) return false;"
             "return [...document.querySelectorAll(\"a.cbre-c-pl-property-card-link\")]"
@@ -111,67 +122,66 @@ def _open(pg, url: str, ready: str, tries: int = 3, wait: int = 7000,
                 pg.reload(wait_until="domcontentloaded")
         except Exception:
             pass
-        pg.wait_for_timeout(wait if i == 0 else retry_wait)
+        delay = wait if i == 0 else retry_wait
         try:
-            if pg.evaluate(ready):
+            pg.wait_for_function(ready, timeout=delay, polling=500)
+        except Exception:
+            pass
+        try:
+            if pg.evaluate(ready) or (ready != _DETAIL_READY and _EMPTY.search(
+                    pg.evaluate("() => document.body.innerText") or "")):
                 return True
         except Exception:
             pass
     return False
 
-_CITY_STATE = re.compile(r"([^,\n]+),\s*([A-Z]{2})\s*(\d{5})")
-_SIZE = re.compile(r"([\d,]+)\s*(?:-\s*([\d,]+))?\s*(?:sqft|sq\.?\s*ft|SF)", re.I)
-_RATE = re.compile(r"\$\s*[\d,]+(?:\.\d+)?\s*(?:-\s*\$?\s*[\d,]+(?:\.\d+)?\s*)?"
-                   r"/\s*(?:sqft|sq\.?\s*ft|SF)\s*/\s*(?:mo|yr|month|year)", re.I)
+def _listing_id(url: str) -> str:
+    p = urlsplit(url or "")
+    if p.scheme not in {"http", "https"} or p.hostname not in {"www.cbre.com", "cbre.com"}:
+        return ""
+    m = re.search(r"/details/([\w-]+)(?:/|$)", p.path, re.I)
+    return m[1].casefold() if m else ""
+
+
+def _address_at(lines: list, i: int) -> str:
+    match = _CITY_STATE.search(lines[i])
+    if not match:
+        return ""
+    street = lines[i][:match.start()].strip(" ,") or (lines[i - 1] if i else "")
+    # 保留多个门牌和明确的房号，不把楼名或邮编单独当成街道。
+    if not re.match(r"^\d+\S*\s+\S+", street) or re.search(r"\$|\b(?:sf|sqft)\b", street, re.I):
+        return ""
+    return f"{street}, {match[1].strip()}, {match[2].upper()} {match[3] or ''}".rstrip()
 
 
 def _parse_card(text: str, city: str, state: str) -> dict:
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    # 兜底：卡片首行是交易类型（"Office For Lease"/"Industrial For Sale"）。
-    # 即使筛选项失效也绝不把纯「For Sale」当租赁房源核查；
-    # 但 "Office For Sale/Lease" 是租售双挂，必须保留。
+    lines = _detail_lines(text)
     head = " ".join(lines[:2]).lower()
     if re.search(r"\bfor sale\b", head) and "lease" not in head:
         return {}
-    addr = price = area = agent = ""
-    for i, ln in enumerate(lines):
-        m = _CITY_STATE.search(ln)
-        if m and not addr:
-            street = lines[i - 1] if i > 0 else ""
-            addr = f"{street}, {ln}".strip(" ,")
-            continue
-        if not area:
-            m2 = _SIZE.search(ln)
-            if m2:
-                area = (m2.group(1) or "").replace(",", "")
-                continue
-        if not price:
-            m3 = _RATE.search(ln)
-            if m3:
-                price = m3.group(0).strip()
-                continue
-        if not agent and _person_like(ln) \
-                and not re.search(r"for lease|for sale|sqft|medical|office|retail|industrial", ln, re.I):
-            agent = ln
-    if not addr:
+    positions = [i for i, line in enumerate(lines) if _CITY_STATE.search(line)]
+    if len(positions) != 1:
         return {}
-    # 强制城市/州校验：CBRE 筛选失效时会退到默认城市（实测默认是 Las Vegas）
-    m_st = _CITY_STATE.search(addr)
-    st_in = m_st.group(2) if m_st else ""
-    if state and st_in and st_in.upper() != state.upper():
+    i = positions[0]
+    addr = _address_at(lines, i)
+    if not matches_location(addr, city, state):
         return {}
-    return {"address": re.sub(r"\s+", " ", addr).strip(" ,"), "price": price,
-            "area": area, "agent": agent, "undisclosed": not price}
+    # 卡片只有楼栋级面积、宣传起价。即便字段完整也要由同一挂牌的详情确认。
+    fields = lines[i + 1:]
+    price, area, ambiguous = commercialcafe._terms("\n".join(fields))
+    agent = next((s for s in fields if _person_like(s)), "")
+    return {"address": re.sub(r"\s+", " ", addr), "price": "" if ambiguous else price,
+            "area": area, "agent": agent, "undisclosed": not price, "price_uncertain": True}
 
 
 def search_candidates(city: str, state: str, price_min: int, price_max: int,
-                      limit: int = 40, tag: str = "search", page: int = 1) -> dict:
+                      limit: int | None = 40, tag: str = "search", page: int = 1) -> dict:
     page_no = max(int(page or 1), 1)
     # transactiontype=isLetting 是 CBRE 的「Lease」筛选项；不带这个参数时
     # 页面默认 transactiontype=allTypes，会把「For Sale」的房源一起返回
     # （实测 Nashville 第 1 页混进 Industrial For Sale）。
     url = (f"{_BASE}/properties/properties-for-lease/commercial-space"
-           f"?location={city}%2C%20{state}&transactiontype=isLetting")
+           f"?location={quote(city + ', ' + state, safe='')}&transactiontype=isLetting")
     if page_no > 1:
         url += f"&page={page_no}"
     shot = ""
@@ -182,12 +192,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         # 就绪条件用「目标州的卡片已出现」，避免抓到筛选生效前的默认城市结果
         # 列表首屏实测要 12s 左右（Nashville t=4s 0 张、t=8s 0 张、t=12s 25 张），
         # 等待时间给不够就会误判成「本页没有房源」
-        if not _open(pg, url, _list_ready_js(state), tries=3, wait=13000, retry_wait=9000):
-            for _ in range(10):
-                texts = pg.evaluate(_CARDS_JS) or []
-                if texts:
-                    break
-                pg.wait_for_timeout(2500)
+        _open(pg, url, _list_ready_js(state), tries=3, wait=13000, retry_wait=9000)
         # 筛选打完会重渲染列表，稳一下再抓（否则可能抓到过渡态）
         pg.wait_for_timeout(1500)
         texts = pg.evaluate(_CARDS_JS) or []
@@ -206,10 +211,19 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     finally:
         browser.safe_close(pg)
 
-    candidates, seen = [], set()
+    candidates, seen, page_ids = [], set(), set()
+    outside = 0
     for card in texts:
         text = card.get("text", "") if isinstance(card, dict) else str(card)
-        url_ = card.get("url", "") if isinstance(card, dict) else ""
+        link = card.get("url", "") if isinstance(card, dict) else ""
+        ident = _listing_id(link)
+        if link and not ident:
+            continue
+        page_ids.add(ident or " ".join(text.split()).casefold())
+        locality = next((s for s in _detail_lines(text) if _CITY_STATE.search(s)), "")
+        if locality and not matches_location(locality, city, state):
+            outside += 1
+            continue
         p = _parse_card(text, city, state)
         if not p:
             continue
@@ -217,26 +231,19 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
         if key in seen:
             continue
         seen.add(key)
-        candidates.append({
-            "address": p["address"], "price": p["price"], "agent": p["agent"],
-            "phone": "", "email": "", "area": p["area"],
-            "undisclosed": p["undisclosed"],
-            "listing_url": url_,      # 详情页链接：后面抓电话/邮箱/套间表靠它
-            "spaces": [],
-        })
-        if len(candidates) >= limit:
+        candidates.append({**p, "phone": "", "email": "", "listing_url": link, "spaces": []})
+        if limit and len(candidates) >= limit:
             break
 
-    if not candidates:
-        return {"status": "warn",
-                "message": (f"CBRE 第 {page_no} 页没有 {city}, {state} 的房源"
-                            f"（城市筛选未生效时会被州校验全部丢弃，属正常保护）"),
-                "candidates": [], "screenshot": shot, "total_pages": 0,
-                "not_found": page_no > 1}
-    msg = (f"CBRE 第 {page_no} 页采集到 {len(candidates)} 个 {city} 房源"
-           f"（带详情页链接；价格/面积/电话/邮箱按详情页取，面议房源直接淘汰）")
-    return {"status": "pass", "message": msg, "candidates": candidates,
-            "screenshot": shot, "total_pages": 0}
+    # 有原始卡片但全是周边物业时，下一页仍可能有目标城市的房源。
+    if not texts:
+        empty = bool(_EMPTY.search(low))
+        msg = "已确认没有匹配结果" if empty else "未读取到房源，页面是否加载完成无法确认"
+        return {"status": "warn" if empty else "fail", "message": f"CBRE 第 {page_no} 页{msg}",
+                "candidates": [], "screenshot": shot, "total_pages": 0, "not_found": empty}
+    msg = f"CBRE 第 {page_no} 页采集到 {len(candidates)} 个 {city}, {state} 房源，排除 {outside} 个异地挂牌"
+    return {"status": "pass" if candidates else "warn", "message": msg, "candidates": candidates,
+            "screenshot": shot, "total_pages": 0, "page_ids": sorted(page_ids), "outside_city": outside}
 
 
 # ---------- 详情页解析 ----------
@@ -246,7 +253,7 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
 #   Nashville, TN 37214             ← 城市 州 邮编
 #   For Lease
 #   10,746 - 40,000 sqft
-#   Lease Price | $24.50            ← 无单位，CBRE 惯例是 $/SF/YR
+#   Lease Price | $24.50            ← 未给计价周期，不能据此推算月租
 #   ...
 #   Sizes and Measurements
 #   Minimum Space Available | 10,746 sqft
@@ -268,8 +275,11 @@ _DETAIL_JS = r"""
 }
 """
 
-_AREA_LINE = re.compile(r"^([\d,]+)\s*(?:sq\.?\s*ft|sqft|SF)$", re.I)
-_SUITE_LINE = re.compile(r"^(Suite|Ste|Unit|Floor|Building)\b\s*([A-Za-z0-9-]+)", re.I)
+_SUITE_LINE = re.compile(
+    r"^(?:building\s+[\w-]+,\s*(?:suite|unit)\s*#?[\w-]+|"
+    r"(?:first|second|third|fourth|fifth|ground|\d+(?:st|nd|rd|th))\s+floor\s+suite(?:\s+#?[\w-]+)?|"
+    r"(?:suite|ste\.?|unit|floor|building|space)(?:\s+|#|(?=\d))#?\s*(?!(?:type|available|size|status|details|area|plan)\b)"
+    r"[\w-]+|#\w+|(?:\d+(?:st|nd|rd|th)|ground|lower|upper)\s+floor)\b", re.I)
 _PERSON = re.compile(r"^[A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+){1,3}$")
 # 经纪人卡片偶尔把楼名/公司名放在姓名位置（"Manhattan Beach Towers"、"The Torrance"），
 # 这类词不可能是人名，混进来会让「中介」字段和电话邮箱对不上
@@ -282,12 +292,19 @@ _ORG_WORDS = re.compile(
 def _person_like(name: str) -> bool:
     return (bool(name) and bool(_PERSON.fullmatch(name))
             and not _ORG_WORDS.search(name)
-            and not re.search(r"\b(phone|email|fax|call|pricing|undisclosed|contact)\b",
+            and not re.search(r"\b(phone|email|fax|call|pricing|undisclosed|contact|available|lease|sale|sqft|price|"
+                              r"rate|negotiable|upon request|details|spaces?|schedule|tour|ask|request)\b",
                               name, re.I))
 
 
 def _detail_lines(body: str) -> list:
-    return [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
+    body = re.split(r"(?im)^\s*(?:other properties|similar properties|nearby properties|"
+                    r"related properties|you may also like)\b", body or "", maxsplit=1)[0]
+    # 周期有时单独显示在金额的下一行。只连接明确的单位，不为裸金额猜测周期。
+    body = re.sub(r"(?i)(?<=\d)\s+(?=(?:per\s+|/\s*)(?:sf|sq(?:uare)?\.?\s*f|month|year|mo\b|yr\b))",
+                  " ", body)
+    body = re.sub(r"(?i)\s+per\s+(?=(?:sf|sq(?:uare)?\.?\s*f|month|year|mo\b|yr\b))", "/", body)
+    return [ln.strip() for ln in re.split(r"[\n|]", body) if ln.strip()]
 
 
 _ADDR_TAIL = re.compile(
@@ -317,83 +334,151 @@ _NAV_WORDS = re.compile(r"search results|skip to|properties for|for lease|about 
 
 
 def _detail_address(lines: list) -> tuple:
-    """返回 (楼名, 地址)。锚点是「城市, 州 邮编」行，上一行必须是门牌行。"""
+    """返回 (楼名, 地址)，保留房号，忽略错误页面中的其他物业。"""
     for i, ln in enumerate(lines):
-        if not re.fullmatch(r"[A-Za-z .'-]+,\s*[A-Z]{2}\s*\d{5}", ln):
+        if re.match(r"^(?:spaces available|get in touch|pricing information)$", ln, re.I):
+            break
+        match = _CITY_STATE.search(ln)
+        if not match:
             continue
-        if i < 1:
-            continue
-        street = _clean_street(lines[i - 1])
-        if not street:
+        addr = _address_at(lines, i)
+        if not addr and i:
+            street = _clean_street(lines[i - 1])
+            addr = f"{street}, {ln}" if street else ""
+        if not addr:
             continue
         name = ""
         if i >= 2:
             cand = lines[i - 2]
-            if (cand and len(cand) < 60 and not re.search(r"\d{3,}", cand)
-                    and not _NAV_WORDS.search(cand)):
+            if len(cand) < 60 and not re.search(r"\d{3,}", cand) and not _NAV_WORDS.search(cand):
                 name = cand
-        return name, f"{street}, {ln}"
+        return name, addr
     return "", ""
 
 
-def _detail_rate(lines: list) -> str:
-    """「Lease Rate $24.50」这类无单位报价 → 补 /SF/YR（CBRE 挂牌惯例）。
+_RENT = re.compile(r"^(?:lease (?:rate|price)|rent(?:al rate)?|base rent|asking rent)\b(?!\s+type\b)\s*:?\s*(.*)$", re.I)
+_PRICING = re.compile(r"^(?:pricing information|get in touch|about\b|location\b|contact us\b)", re.I)
+_AVAILABLE = re.compile(r"^spaces available\b", re.I)
+_AREA_LINE = re.compile(r"^(?:size\s*:?\s*)?(\d{1,3}(?:,\d{3})+|\d+)\s*(?:sq\.?\s*ft|sf)$", re.I)
+_NOT_RENT = re.compile(r"\b(?:upon request|contact (?:a )?broker|contact for|undisclosed|negotiable)\b", re.I)
+_EXTRAS = re.compile(r"\b(?:additional rent|electricity|utilities|supplemental rent|maintenance|"
+                     r"janitorial|operating expenses|taxes|parking|insurance|CAM|deposit|fees?)\b", re.I)
 
-    为什么必须补：loopnet.monthly_price 把「$24.50」这种 <100 且无单位的数字
-    判为无法换算，直接转人工；补上单位后 24.50 × 面积 ÷ 12 才是真实月租。
-    """
-    for key in ("Lease Rate", "Lease Price", "Rent"):
-        if key not in lines:
+
+def _rate_fields(lines: list) -> list:
+    """只取租金标签自己的值，不在后续套间或停车费用里寻找第一个美元数。"""
+    values = []
+    for i, line in enumerate(lines):
+        match = _RENT.match(line)
+        if not match:
             continue
-        j = lines.index(key)
-        for ln in lines[j + 1:j + 4]:
-            m = re.search(r"\$\s*[\d,]+(?:\.\d+)?\s*(?:/\s*[A-Za-z]+(?:\s*/\s*[A-Za-z]+)?)?", ln)
-            if not m:
-                continue
-            txt = m.group(0).strip()
-            if not re.search(r"/", txt):
-                return f"{txt}/SF/YR"
-            return txt
-    return ""
+        value = match[1] or (lines[i + 1] if i + 1 < len(lines) else "")
+        after = i + (1 if match[1] else 2)
+        if after < len(lines) and re.match(r"(?i)^(?:and up\b|\+|starting at\b|per (?:seat|desk)\b)", lines[after]):
+            value += " " + lines[after]
+        values.append(value)
+    return values
+
+
+def _overview(lines: list) -> list:
+    result = []
+    in_table = False
+    # 页头导航也有 About Us。只在当前挂牌地址之后识别详情分区。
+    start = next((i + 1 for i, line in enumerate(lines)
+                  if _CITY_STATE.search(line) and _address_at(lines, i)), 0)
+    for line in lines[start:]:
+        if line.casefold() == "location description":
+            continue
+        if _AVAILABLE.match(line):
+            in_table = True
+        if _PRICING.match(line):
+            if not line.lower().startswith("pricing information"):
+                break
+            in_table = False
+        if not in_table:
+            result.append(line)
+    return result
+
+
+def _detail_rate(lines: list) -> str:
+    summary = _overview(lines)
+    values = _rate_fields(summary)
+    if not values or any(_NOT_RENT.search(v) or _EXTRAS.search(v) for v in values):
+        return ""
+    if commercialcafe._BY_SEAT.search("\n".join(summary)):
+        return ""
+    rate, _, uncertain = commercialcafe._terms("\n".join(values))
+    return "" if uncertain or any(re.search(r"\+|\band up\b", v, re.I) for v in values) else rate
 
 
 def _detail_spaces(lines: list, rate: str) -> list:
-    """Spaces Available 表：套间名 → 面积 → 状态/租赁类型，逐个换算月租。"""
-    if "Spaces Available" not in lines:
-        return []
-    start = lines.index("Spaces Available") + 1
-    out, cur = [], None
-    for ln in lines[start:]:
-        if ln.startswith(("Pricing Information", "Get in touch", "About ", "Other properties")):
-            break
-        m = _SUITE_LINE.match(ln)
-        if m:
-            cur = {"name": ln, "size": "", "rate": rate, "monthly": None}
-            out.append(cur)
+    """套间单独核价。整栋单价可用于未另标价的套间，整栋总价不能复制到每一间。"""
+    blocks = []
+    in_table = False
+    for ln in lines:
+        if _AVAILABLE.match(ln):
+            in_table = True
             continue
-        m = _AREA_LINE.match(ln)
-        if m and cur is not None and not cur["size"]:
-            cur["size"] = m.group(1).replace(",", "")
-            mp = monthly_price(rate, cur["size"]) if rate else None
-            cur["monthly"] = mp
-    return [s for s in out if s["size"]]
+        if not in_table:
+            continue
+        if _PRICING.match(ln):
+            break
+        label = _SUITE_LINE.match(ln)
+        if label:
+            blocks.append([label[0], ln[label.end():].strip()])
+        elif blocks:
+            blocks[-1].append(ln)
+    out = []
+    unknown_period = not rate and any("$" in s for s in _rate_fields(_overview(lines)))
+    for name, *values in blocks:
+        text = "\n".join(values)
+        if re.search(r"(?im)^\s*(?:status\s*:?\s*)?(?:leased|unavailable|not available|occupied|withdrawn)\b", text):
+            continue
+        # 明确单列的费用及其紧随的金额不属于基础租金。
+        rent_lines = [v for i, v in enumerate(values) if not _EXTRAS.search(v)
+                      and not (i and _EXTRAS.search(values[i - 1]) and v.startswith("$"))]
+        rent_text = "\n".join(rent_lines)
+        # 单套间有时只标 $23/sqft。只有本挂牌明确的同额每平方英尺
+        # 报价才能补足周期，不能把裸金额、不同费率或其他套间的单价套过来。
+        if len(blocks) == 1 and "/SF/" in rate and rent_text.count("$") == 1:
+            partial = re.search(r"(?im)^\$([\d,]+(?:\.\d+)?)\s*/\s*(?:sf|sqft)$", rent_text)
+            tail = rent_text[partial.end():].strip() if partial else ""
+            if (partial and partial[1] == rate[1:].split("/")[0]
+                    and (not tail or re.match(r"(?i)^(?:status|lease type)\b", tail))):
+                rent_text = rent_text[:partial.start()] + rate + rent_text[partial.end():]
+        local, size, uncertain = commercialcafe._terms(rent_text)
+        own_rate = bool(_rate_fields(rent_lines) or _NOT_RENT.search(rent_text) or "$" in rent_text)
+        if not own_rate and ("/SF/" in rate or len(blocks) == 1):
+            local = rate
+        uncertain = bool(uncertain or not size or (not own_rate and unknown_period)
+                         or re.search(r"(?im)^(?:and up\b|\+|starting at\b|/\s*(?:mo|yr)\b)", rent_text)
+                         or re.search(r"\$[^\n]*(?:\+|\band up\b)", rent_text, re.I)
+                         or (local and _NOT_RENT.search(rent_text)))
+        monthly = monthly_price(local, size) if local and not uncertain else None
+        out.append({"name": name, "size": size, "rate": local,
+                    "monthly": round(monthly, 2) if monthly else None,
+                    "price_uncertain": uncertain})
+    return out
 
 
 def _detail_area(lines: list, spaces: list) -> str:
-    """优先 Total Space Available，其次各套间面积之和，最后 Min/Max 区间。"""
-    for key in ("Total Space Available", "Minimum Space Available"):
-        if key in lines:
-            j = lines.index(key)
-            for ln in lines[j + 1:j + 3]:
-                m = _AREA_LINE.match(ln)
-                if m:
-                    return m.group(1).replace(",", "")
     if spaces:
-        try:
-            return str(max(int(s["size"]) for s in spaces))
-        except ValueError:
-            return ""
-    return ""
+        return spaces[0]["size"] if len(spaces) == 1 else ""
+    if any(_AVAILABLE.match(ln) for ln in lines):
+        return ""  # 有套间表但解析失败或均已出租，不能套用楼栋面积。
+    # 不采用最小面积或范围端点。只有可租总面积明确且无分租冲突才可计算。
+    sizes = set()
+    for i, line in enumerate(lines):
+        match = re.match(r"^(?:(?:total|minimum|maximum) space available|available space|space available)\b\s*:?\s*(.*)$", line, re.I)
+        if match:
+            value = match[1] or (lines[i + 1] if i + 1 < len(lines) else "")
+            area = _AREA_LINE.fullmatch(value)
+            if not area or int(area[1].replace(",", "")) == 0:
+                return ""
+            sizes.add(area[1].replace(",", ""))
+    if not any(re.match(r"^(?:total space available|available space|space available)\b", ln, re.I) for ln in lines):
+        return ""
+    return sizes.pop() if len(sizes) == 1 else ""
 
 
 def _detail_agents(lines: list, limit: int = 2) -> str:
@@ -440,19 +525,15 @@ def _reveal_contacts(pg) -> list:
             if name in seen:
                 continue
             btn = el.query_selector("button[class*='brokerContactLink']")
-            if btn is None:
-                continue
-            btn.dispatch_event("click")
-            pg.wait_for_timeout(700)
-            links = pg.evaluate(
-                "() => ({tel: [...document.querySelectorAll(\"a[href^='tel']\")]"
-                ".map(a => a.getAttribute('href')),"
-                " mail: [...document.querySelectorAll(\"a[href^='mailto']\")]"
-                ".map(a => a.getAttribute('href'))})")
-            tel = next((x.split(":", 1)[1].strip() for x in (links.get("tel") or [])
-                        if x and x.split(":", 1)[-1].strip()), "")
-            mail = next((x.split(":", 1)[1].strip() for x in (links.get("mail") or [])
-                         if x and x.split(":", 1)[-1].strip()), "")
+            if btn is not None:
+                btn.dispatch_event("click")
+                pg.wait_for_timeout(700)
+            # 网页页脚客服或另一位经纪人的链接不能归到当前姓名。
+            links = el.evaluate("""card => [...card.querySelectorAll('a[href^="tel:" i],a[href^="mailto:" i]')]
+                .filter(a => a.getClientRects().length && getComputedStyle(a).visibility === "visible")
+                .map(a => a.getAttribute("href"))""")
+            fields = commercialcafe._broker_fields("", [{"name": name, "links": links}])
+            tel, mail = fields["phone"], fields["email"]
             if tel or mail:
                 seen.add(name)
                 out.append({"name": name, "phone": tel, "email": mail})
@@ -466,52 +547,71 @@ def fetch_broker_info(listing_url: str) -> dict:
     info = {"price": "", "agent": "", "phone": "", "email": "", "area": "",
             "spaces": [], "photo_urls": [], "address": "", "building": "",
             "contacts": []}
-    if not listing_url:
+    if not _listing_id(listing_url):
         return info
     pg = browser.new_page_in(_PROFILE)
     try:
         _open(pg, listing_url, _DETAIL_READY, tries=3, wait=8000)
-        # 套间表是异步渲染的：没有 "Spaces Available" 就再等等
-        body = ""
-        for _ in range(6):
+        if _listing_id(pg.url) != _listing_id(listing_url):
+            info["gone"] = True
+            return info
+        # 联系按钮和租金标题早于套间表出现。等同一挂牌的报价及表格稳定。
+        body, previous = "", None
+        for attempt in range(9):
             body = pg.evaluate("() => document.body.innerText") or ""
-            if "Spaces Available" in body or "Lease Rate" in body or "Lease Price" in body:
+            snapshot = _detail_lines(body)
+            rate = _detail_rate(snapshot)
+            table = _detail_spaces(snapshot, rate)
+            address = _detail_address(snapshot)[1]
+            current = (address, rate, table, _detail_area(snapshot, table))
+            if address and current == previous and (
+                    (rate and table and any(s["monthly"] for s in table))
+                    or (attempt >= 4 and rate and current[-1])
+                    or (attempt >= 4 and _NOT_RENT.search(body))):
                 break
-            pg.wait_for_timeout(2000)
+            previous = current
+            if attempt < 8:
+                pg.wait_for_timeout(1000)
         try:
             extra = pg.evaluate(_DETAIL_JS) or {}
         except Exception:
             extra = {}
         lines = _detail_lines(body or extra.get("text", ""))
+        if _listing_id(pg.url) != _listing_id(listing_url):
+            info["gone"] = True
+            return info
         if not lines:
+            return {**info, "status": "fail"}
+        if re.search(r"\bfor sale\b", " ".join(lines[:8]), re.I) and not re.search(
+                r"\blease\b", " ".join(lines[:8]), re.I):
+            info["gone"] = True
+            return info
+        info["building"], info["address"] = _detail_address(lines)
+        if not info["address"]:
+            info["unverified_address"] = True
             return info
         rate = _detail_rate(lines)
         spaces = _detail_spaces(lines, rate)
-        info["building"], info["address"] = _detail_address(lines)
         info["price"] = rate
         info["spaces"] = spaces
         info["area"] = _detail_area(lines, spaces)
+        info["price_uncertain"] = bool(spaces or not rate or not info["area"])
         info["photo_urls"] = list(extra.get("imgs") or [])
-        # 只有单个套间时，用套间面积当面积（比 Total 更贴合实际要租的房）
-        if len(spaces) == 1 and spaces[0]["size"]:
-            info["area"] = spaces[0]["size"]
-
         # 面议房源（Contact Broker For Pricing）：pipeline 会直接判不通过，
         # 没必要再逐个点电话/邮箱（每次点击 +0.7s，纯浪费）
         if not rate and not any(s.get("monthly") is not None for s in spaces):
-            info["agent"] = _detail_agents(lines)
+            info["agent"] = _detail_agents(lines, limit=1)
             return info
 
         contacts = _reveal_contacts(pg)[:4]
         if contacts:
             info["contacts"] = contacts
-            info["agent"] = " / ".join(c["name"] for c in contacts[:3])
-            info["phone"] = " / ".join(dict.fromkeys(c["phone"] for c in contacts if c["phone"]))
-            info["email"] = " / ".join(dict.fromkeys(c["email"] for c in contacts if c["email"]))
+            best = max(contacts, key=lambda c: 2 * bool(c["phone"]) + bool(c["email"]))
+            info.update(agent=best["name"], phone=best["phone"], email=best["email"])
         else:
-            info["agent"] = _detail_agents(lines)
+            info["agent"] = _detail_agents(lines, limit=1)
     except Exception:
-        pass
+        info["status"] = "fail"
     finally:
         browser.safe_close(pg)
     return info
@@ -528,16 +628,10 @@ def candidates_from_urls(urls: list) -> dict:
         if not u:
             continue
         info = fetch_broker_info(u)
-        if not info.get("price") and not info.get("spaces"):
+        if not info.get("address") or not (info.get("price") or info.get("spaces")):
             problems.append(u)
             continue
-        # 地址随详情页一起解析（手动链接没有卡片文案，地址必须从页面上取）
-        addr = info.get("address", "")
-        out.append({"address": addr, "price": info.get("price", ""),
-                    "agent": info.get("agent", ""), "phone": info.get("phone", ""),
-                    "email": info.get("email", ""), "area": info.get("area", ""),
-                    "undisclosed": False, "listing_url": u,
-                    "spaces": info.get("spaces") or []})
+        out.append({**info, "undisclosed": False, "listing_url": u})
     if not out:
         return {"status": "fail", "screenshot": "",
                 "message": f"CBRE 链接未解析出价格/套间（{len(problems)} 条），"

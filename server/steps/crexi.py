@@ -2,8 +2,7 @@
 
 与 LoopNet 步骤完全同构：返回同样的候选结构
   candidates: [{address, price, agent, phone, email, area, listing_url}]
-价格换算/面积解析直接复用 loopnet.monthly_price / _parse_area / _parse_price，
-所以「城市+州 + 月租区间」的筛选口径与 LoopNet 一致，结果字段也一致。
+列表文本解析复用 LoopNet，套间总租金与单价换算按 Crexi 的报价字段处理。
 
 与 LoopNet 的实测差异（都写进代码注释，避免后人踩）：
   - 搜索页：/search/properties-for-lease/<city>-<state>?page=N，每页 60 条
@@ -13,11 +12,12 @@
   - 网站会把页面自动翻译成中文（Google 翻译脚本）→ 必须拦截，
     否则 "$4/SF/MO" 变成「每平方英尺每月 4 美元」，所有价格正则全废
 """
+import math
 import re
 import threading
 
 from .. import browser
-from .loopnet import _parse_area, _parse_price, monthly_price
+from .loopnet import _parse_area, _parse_price
 
 _BASE = "https://www.crexi.com"
 _SEARCH = _BASE + "/search/properties-for-lease/"
@@ -86,8 +86,7 @@ _PAGES_JS = r"""
 _DETAIL_JS = r"""
 () => {
     const txt = e => e ? (e.innerText || "").trim() : "";
-    const out = {h1: "", price: "", building: "", brokers: [], brokerage: "", spaces: [],
-                 phones: [], emails: []};
+    const out = {h1: "", price: "", building: "", brokers: [], brokerage: "", spaces: []};
     out.h1 = txt(document.querySelector("h1"));
     const pp = document.querySelector("[data-cy=primary-price]");
     if (pp) out.price = (pp.innerText || "").split("\n")[0].trim();
@@ -102,15 +101,26 @@ _DETAIL_JS = r"""
             row = row.parentElement;
         }
     }
-    out.brokers = [...document.querySelectorAll("[data-cy=broker-name-link]")]
-        .map(txt).filter(Boolean);
+    // 只取同一名经纪人的可见链接。全页检索会混入页脚客服或另一位经纪人。
+    const nameSelector = "[data-cy=broker-name-link]";
+    for (const name of document.querySelectorAll(nameSelector)) {
+        if (!txt(name) || !name.getClientRects().length || name.closest("footer,nav")) continue;
+        const person = {name: txt(name), phones: [], emails: []};
+        let box = name.parentElement;
+        for (let i = 0; i < 5 && box && !box.matches("body,main,html"); i++, box = box.parentElement) {
+            if (box.querySelectorAll(nameSelector).length !== 1 || box.querySelector("footer,nav")) break;
+            for (const a of box.querySelectorAll("a[href^='tel:' i],a[href^='mailto:' i]")) {
+                if (!a.getClientRects().length || getComputedStyle(a).visibility !== "visible") continue;
+                const val = a.getAttribute("href").split(/[?#]/)[0];
+                const dest = /^tel:/i.test(val) ? person.phones : person.emails;
+                dest.push(val.replace(/^(tel|mailto):/i, "").trim());
+            }
+            if (person.phones.length || person.emails.length) break;
+        }
+        out.brokers.push(person);
+    }
     const m = (document.body.innerText || "").match(/Listed by\s*([^\n]+)/);
     out.brokerage = m ? m[1].trim() : "";
-    // 登录态下经纪人电话/邮箱会渲染成 tel:/mailto: 链接（未登录打码没有）
-    out.phones = [...document.querySelectorAll("a[href^='tel:']")]
-        .map(a => (a.href || "").replace(/^tel:/i, "").trim()).filter(Boolean);
-    out.emails = [...document.querySelectorAll("a[href^='mailto:']")]
-        .map(a => (a.href || "").replace(/^mailto:/i, "").trim()).filter(Boolean);
     // 套间：取整块文案（前 3 行 = 套间名/单价/面积，块内后面还有
     // Rentable SqFt、Total Monthly Rent —— 单价写 "Undisclosed" 时唯一能拿到月租的地方）
     out.spaces = [...document.querySelectorAll("[data-cy=space]")].map(e =>
@@ -203,48 +213,81 @@ def _clean_h1(h1: str) -> str:
     return s.strip(" |,")
 
 
+# API 和详情页共用原有 API 单价上限。超限只能标为存疑，不能将单价猜作总价。
+_RATE_MAX_YR = 200.0
+_RATE_MAX_MO = 20.0
+_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_SIZE_LINE = re.compile(rf"({_AMOUNT})\s*(?:sq\.?\s*ft\.?|sf)", re.I)
+_RENT_LABEL = re.compile(r"^(?:lease rate|base rent|rent)\b\s*:?\s*", re.I)
+_QUOTE = re.compile(
+    rf"\$\s*({_AMOUNT})\s*(?:/?\s*(sf|sq\.?\s*ft\.?)\s*)?(?:/|per\s+)\s*"
+    r"(mo(?:nth(?:ly)?)?|yr|year(?:ly)?)\b", re.I)
+
+
+def _num(value) -> float | None:
+    """只接受明确的正数。区间、占位零、非法分组均不可用。"""
+    raw = str(value or "").strip()
+    if not re.fullmatch(rf"\$?\s*{_AMOUNT}", raw):
+        return None
+    amount = float(raw.lstrip("$ ").replace(",", ""))
+    return amount if math.isfinite(amount) and amount > 0 else None
+
+
+def _money(value: float) -> str:
+    return f"${value:,.6f}".rstrip("0").rstrip(".")
+
+
+def _single_value(data: dict, key: str) -> float | None:
+    """Crexi 的套间单价也会只给 Min。明确存在区间时不可把端点当成定值。"""
+    lo, hi = _num(data.get(key + "Min")), _num(data.get(key + "Max"))
+    if lo and hi and lo != hi:
+        return None
+    return _num(data.get(key)) or (lo if hi or key.startswith("perSqft") else None)
+
+
 def _plausible_rate(rate: str) -> bool:
-    """单价是否可信。实测 Crexi 上有「$1,450/SF/MO × 455 SF」这种把
-    「每月总价」误填到单价栏的房源，换算成月租是 $65 万 → 不能当成超预算淘汰，
-    标为「无法判定」转人工（宁可疑也不杀错，与 SOP 一致）。"""
-    m = re.search(r"\$\s*([\d,]+(?:\.\d+)?)", rate or "")
-    if not m:
-        return True
-    try:
-        val = float(m.group(1).replace(",", ""))
-    except ValueError:
-        return True
-    low = (rate or "").lower()
-    if re.search(r"sf\s*/\s*mo|/\s*sf\s*/\s*mo", low):     # 每英尺每月：> $100 不合理
-        return val <= 100
-    if re.search(r"sf\s*/\s*yr|/\s*sf\s*/\s*yr", low):     # 每英尺每年：> $1,000 不合理
-        return val <= 1000
-    return True
+    match = _QUOTE.fullmatch((rate or "").strip())
+    if not match or not match[2]:
+        return False
+    amount = _num(match[1])
+    limit = _RATE_MAX_MO if match[3].lower().startswith("mo") else _RATE_MAX_YR
+    return amount is not None and amount <= limit
 
 
-def _labeled_value(lines: list, label: str) -> str:
-    """套间块里取「标签 → 下一行值」（实测：Rentable SqFt\\n2,000）。"""
-    for i, ln in enumerate(lines):
-        if label in (ln or "").lower():
-            for nxt in lines[i + 1:i + 3]:
-                v = re.sub(r"[^\d,]", "", nxt or "")
-                if v:
-                    return v.replace(",", "")
+def _suite_quote(size: int, prices: dict) -> dict:
+    """显示单价与月租必须来自同一字段。先取总价，再按套间面积换算。"""
+    rejected = {}
+    for key, unit, factor in (
+        ("totalMonthly", "MO", 1),
+        ("totalAnnual", "YR", 1 / 12),
+        ("perSqftMonthly", "SF/MO", size),
+        ("perSqftAnnual", "SF/YR", size / 12),
+    ):
+        amount = _single_value(prices, key)
+        if amount is None:
+            continue
+        rate = f"{_money(amount)}/{unit}"
+        if unit.startswith("SF/") and not _plausible_rate(rate):
+            if not rejected:
+                rejected = {"rate": rate, "monthly": None, "suspected_total": amount}
+            continue
+        monthly = round(amount * factor, 2)
+        if monthly > 0 and math.isfinite(monthly):
+            return {"rate": rate, "monthly": monthly, "suspected_total": None}
+    result = rejected or {"rate": "", "monthly": None, "suspected_total": None}
+    if any(re.search(r"[1-9]", str(v)) for k, v in prices.items()
+           if k.startswith(("perSqft", "totalMonthly", "totalAnnual", "unknownRent"))):
+        result["price_uncertain"] = True
+    return result
+
+
+def _labeled_text(lines: list, label: str) -> str:
+    """支持同一行或紧接下一行，禁止从后续其它字段借值。"""
+    for i, line in enumerate(lines):
+        match = re.fullmatch(rf"{label}\s*:?\s*(.*)", line, re.I)
+        if match:
+            return match[1] or (lines[i + 1] if i + 1 < len(lines) else "")
     return ""
-
-
-def _total_monthly(lines: list) -> float | None:
-    """套间块里的「Total Monthly Rent」总月租（单价写 Undisclosed 时唯一的价格来源）。"""
-    for i, ln in enumerate(lines):
-        if re.search(r"total\s+monthly\s+rent", ln or "", re.I):
-            for nxt in lines[i + 1:i + 3]:
-                m = re.search(r"\$\s*([\d,]+(?:\.\d+)?)", nxt or "")
-                if m:
-                    try:
-                        return float(m.group(1).replace(",", ""))
-                    except ValueError:
-                        return None
-    return None
 
 
 def _spaces_from_rows(rows: list) -> list:
@@ -269,34 +312,35 @@ def _spaces_from_rows(rows: list) -> list:
                  [ln.strip() for ln in str(raw).splitlines() if ln.strip()])
         if not lines:
             continue
-        name = lines[0]
-        rate = size = ""
-        for ln in lines[1:]:
-            low = ln.lower()
-            if not rate and not size and ("$" in ln or "undisclosed" in low):
-                rate = "" if "undisclosed" in low else _parse_price(ln)
-            elif not size and re.search(r"sq\.?\s*ft|sqft|\bsf\b", ln, re.I):
-                size = _parse_area(ln)
-        size = size or _labeled_value(lines, "rentable sqft") or _labeled_value(lines, "usable sqft")
-        if not size:
+        size_text = (_labeled_text(lines, r"rentable\s+sqft")
+                     or _labeled_text(lines, r"usable\s+sqft"))
+        size = _num(re.sub(r"\s*(?:sq\.?\s*ft\.?|sf)$", "", size_text, flags=re.I))
+        if not size_text:
+            for line in lines[1:]:
+                area = _SIZE_LINE.fullmatch(line)
+                if area and (size := _num(area[1])):
+                    break
+        if not size or not size.is_integer():
             continue
-        monthly = _total_monthly(lines)
-        # 单价栏被误填成「每月总价」的房源（实测 76 Spring St：$5,200/SF/MO × 1,171 SF
-        # 会算出 600 万/月）→ monthly 留 None（不当单价用），另记一个疑似总价，
-        # 交给 pipeline：疑似总价都超预算时即可判死，落在预算内仍转人工复核
-        suspected = None
-        if monthly is None and rate:
-            if _plausible_rate(rate):
-                monthly = monthly_price(rate, size)
-            else:
-                m = re.search(r"\$\s*([\d,]+(?:\.\d+)?)", rate)
-                if m:
-                    try:
-                        suspected = float(m.group(1).replace(",", ""))
-                    except ValueError:
-                        suspected = None
-        spaces.append({"name": name, "size": size, "rate": rate, "monthly": monthly,
-                       "suspected_total": suspected})
+        prices = {"totalMonthly": _labeled_text(lines, r"total\s+monthly\s+rent"),
+                  "totalAnnual": _labeled_text(lines, r"total\s+annual\s+rent")}
+        for i, line in enumerate(lines[1:], 1):
+            # 仅首行报价、紧随首行面积的报价或租金标签对应的值。防止拿 CAM/停车费当租金。
+            if not (i == 1 or (i == 2 and _SIZE_LINE.fullmatch(lines[1]))
+                    or _RENT_LABEL.match(line) or _RENT_LABEL.fullmatch(lines[i - 1])):
+                continue
+            quote = _QUOTE.fullmatch(_RENT_LABEL.sub("", line))
+            if not quote:
+                if "$" in line:
+                    prices["unknownRent"] = line
+                continue
+            period = "Monthly" if quote[3].lower().startswith("mo") else "Annual"
+            key = f"perSqft{period}" if quote[2] else f"total{period}"
+            if not _num(prices.get(key)):
+                prices[key] = quote[1]
+            break
+        spaces.append({"name": lines[0], "size": str(int(size)),
+                       **_suite_quote(int(size), prices)})
     return spaces
 
 
@@ -312,51 +356,83 @@ def _is_real_phone(v) -> bool:
     if not re.match(r"^[\d\s()+.\-]{7,}$", s):
         return False
     digits = re.sub(r"\D", "", s)
-    return bool(digits) and digits not in _PLATFORM_PHONE_DIGITS
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    return (bool(re.fullmatch(r"[2-9]\d{2}[2-9]\d{6}", digits))
+            and digits not in _PLATFORM_PHONE_DIGITS and len(set(digits)) > 1)
 
 
 def _is_real_email(v) -> bool:
-    """格式合法且不是 Crexi 平台邮箱。
-
-    实测出现过 support@ / press@ / info@crexi.com——平台自己发的一切邮箱
-    都不是经纪人真实联系方式，凡 @crexi.com 一律过滤（经纪人不会用平台域名）。"""
+    """拒绝打码地址、平台域名及其子域名。"""
     s = str(v or "").strip().lower()
-    if "@" not in s or "." not in s:
+    if not re.fullmatch(r"[\w.+%-]+@[\w.-]+\.[a-z]{2,}", s):
         return False
-    return not s.endswith("@crexi.com")
+    local, domain = s.split("@")
+    return (not re.fullmatch(r"x{3,}", local)
+            and domain != "crexi.com" and not domain.endswith(".crexi.com"))
+
+
+def _broker_contact(brokers, brokerage="") -> dict:
+    """选用一张资料最全的经纪人名片。只保留与该人绑定的联络方式。"""
+    best = {"agent": brokerage, "phone": "", "email": ""}
+    best_score = -1
+    for broker in brokers or []:
+        if isinstance(broker, str):
+            broker = {"name": broker}
+        if not isinstance(broker, dict):
+            continue
+        name = str(broker.get("name") or "").strip()
+        company = str(broker.get("brokerage") or brokerage).strip()
+        if not name:
+            if not best["agent"]:
+                best["agent"] = company
+            continue
+        phones = [broker.get("phone"), broker.get("phoneNumber")]
+        emails = [broker.get("email"), broker.get("emailAddress")]
+        for values, key in ((phones, "phones"), (emails, "emails")):
+            extra = broker.get(key)
+            values.extend(extra if isinstance(extra, (list, tuple)) else [extra])
+        phone = next((str(p).strip() for p in phones if _is_real_phone(p)), "")
+        email = next((e.strip() for e in emails if isinstance(e, str) and _is_real_email(e)), "")
+        score = 2 * bool(phone) + bool(email)
+        if score > best_score:
+            best = {"agent": f"{name}（{company}）" if company else name,
+                    "phone": phone, "email": email}
+            best_score = score
+    return best
+
+
+def _listing_id(url: str) -> str:
+    match = re.match(r"^https?://(?:www\.)?crexi\.com/lease/properties/(\d+)(?:[/?#]|$)",
+                     str(url), re.I)
+    return match[1] if match else ""
 
 
 def _detail_candidate(page, url: str) -> dict:
     """已打开的详情页 → 候选（地址/价格/经纪人/面积/套间表）。"""
+    expected = _listing_id(url)
+    if not expected or _listing_id(page.url) != expected:
+        return {}
     try:
         info = page.evaluate(_DETAIL_JS) or {}
     except Exception:
         info = {}
-    brokers = [b for b in (info.get("brokers") or []) if b]
-    brokerage = (info.get("brokerage") or "").strip()
-    agent = brokers[0] if brokers else ""
-    if agent and brokerage:
-        agent = f"{agent}（{brokerage}）"
-    elif not agent:
-        agent = brokerage
-    building = re.sub(r"[^\d]", "", str(info.get("building") or ""))
+    broker = _broker_contact(info.get("brokers"), (info.get("brokerage") or "").strip())
+    building = _num(re.sub(r"\s*(?:sq\.?\s*ft|sf)$", "", str(info.get("building") or ""), flags=re.I))
+    price = (info.get("price") or "").strip()
+    quote = _QUOTE.fullmatch(price)
     addr = _clean_h1(info.get("h1", ""))
     # 页面没渲染出来时 h1 会是站点名（实测拿到 "www.crexi.com"），
     # 真地址一定含门牌号——不含数字就判为解析失败，宁可空也不要脏地址进库
     if not re.search(r"\d", addr):
         addr = ""
-    # 登录态下详情页有 tel:/mailto: 链接 → 取真实联系方式；
-    # 未登录打码时列表为空 → 留空（不猜、不伪造），交给跨源交叉查询兜底。
-    # 平台统一转接号/平台邮箱不是经纪人真实联系方式 → 过滤（视为没查到）
-    phones = [p for p in (info.get("phones") or []) if _is_real_phone(p)]
-    emails = [e for e in (info.get("emails") or []) if _is_real_email(e)]
     return {
         "address": addr,
-        "price": (info.get("price") or "").strip(),
-        "agent": agent,
-        "phone": phones[0] if phones else "",   # 未登录打码，不伪造
-        "email": emails[0] if emails else "",
-        "area": building,
+        "price": price,
+        **broker,
+        "area": str(int(building)) if building and building.is_integer() else "",
+        # Total Building SqFt 是整栋面积，不能乘套间的每平方英尺单价。
+        "price_uncertain": not quote or bool(quote[2]) or not _num(quote[1]),
         "undisclosed": "undisclosed" in str(info.get("price") or "").lower(),
         "listing_url": url,
         "spaces": _spaces_from_rows(info.get("spaces") or []),
@@ -427,6 +503,7 @@ def _search_candidates_html(city: str, state: str, price_min: int, price_max: in
         candidates.append({
             "address": addr,
             "price": parsed["price"],
+            "price_uncertain": True,  # 列表面积与单价未必属于同一套间
             "agent": "",
             "phone": "",
             "email": "",
@@ -503,72 +580,20 @@ def _api_page():
     return pg
 
 
-def _num(v):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def _money(txt) -> str:
-    """统一成带 $ 的文案（接口有的字段自带 $，直接拼会出现 "$$1,200"）。"""
-    t = str(txt or "").strip()
-    if not t:
-        return ""
-    return t if t.startswith("$") else f"${t}"
-
-
-# 单价合理性上限：$/SF/YR > 200 或 $/SF/MO > 20 都说明「每月总价」被填进了单价栏
-_RATE_MAX_YR = 200.0
-_RATE_MAX_MO = 20.0
-
-
 def _item_spaces(item: dict) -> list:
-    """接口的 leaseDetails[] → pipeline 的套间结构 [{name,size,rate,monthly}]。
-
-    月租优先级：totalMonthly → totalAnnual/12 → 单价×面积（带合理性阈值）。
-    单价离谱（如 $54,000/SF/YR）时不换算，记 suspected_total 交 pipeline 处理，
-    宁可转人工也不算出个天文数字去误杀。
-    """
+    """将接口 leaseDetails 中每条可用面积与该套间自己的报价配对。"""
     out = []
     for i, d in enumerate(item.get("leaseDetails") or [], 1):
         if not isinstance(d, dict):
             continue
-        size = d.get("rentableSqft") or d.get("rentableSqftMin") or d.get("rentableSqftMax")
-        if not size:
+        size = _single_value(d, "rentableSqft")
+        if not size or not size.is_integer():
             continue
-        size = int(float(size))
-        lr = d.get("leaseRate") or {}
-        per_yr = _num(lr.get("perSqftAnnualMin"))
-        per_mo = _num(lr.get("perSqftMonthlyMin"))
-        monthly = _num(lr.get("totalMonthly"))
-        if monthly is None:
-            annual = _num(lr.get("totalAnnual"))
-            if annual:
-                monthly = round(annual / 12, 2)
-        if monthly is not None and monthly <= 0:
-            monthly = None        # 接口偶尔给 0（占位）→ 当无价，别当"$0/月"算合规
-        suspected = None
-        if monthly is None:
-            if per_mo is not None and 0 < per_mo <= _RATE_MAX_MO:
-                monthly = round(per_mo * size, 2)
-            elif per_yr is not None and 0 < per_yr <= _RATE_MAX_YR:
-                monthly = round(per_yr * size / 12, 2)
-            elif per_mo is not None:
-                suspected = per_mo
-            elif per_yr is not None:
-                suspected = per_yr
-        rate = ""
-        if per_yr is not None:
-            rate = f"${per_yr:g}/SF/YR"
-        elif per_mo is not None:
-            rate = f"${per_mo:g}/SF/MO"
+        lr = d.get("leaseRate")
         out.append({
-            "name": d.get("spaceName") or d.get("name") or f"套间 {i}",
-            "size": str(size),
-            "rate": rate,
-            "monthly": monthly,
-            "suspected_total": suspected,
+            "name": str(d.get("spaceName") or d.get("name") or f"套间 {i}"),
+            "size": str(int(size)),
+            **_suite_quote(int(size), lr if isinstance(lr, dict) else {}),
         })
     return out
 
@@ -577,41 +602,22 @@ def _candidate_from_item(item: dict) -> dict:
     """接口 item → pipeline 候选结构（地址/月租/面积/经纪人/套间表/详情页链接）。"""
     addrs = item.get("address") or []
     addr = (addrs[0].get("fullAddress") if addrs and isinstance(addrs[0], dict) else "") or ""
-    brokers = item.get("brokers") or []
-    b = brokers[0] if brokers and isinstance(brokers[0], dict) else {}
-    agent = (b.get("name") or "").strip()
-    agency = (b.get("brokerage") or "").strip()
-    if agent and agency:
-        agent = f"{agent}（{agency}）"
-    elif not agent:
-        agent = agency
-    # 登录态下搜索接口可能直接带 broker 电话/邮箱（未登录为空/缺字段）
-    api_phone = str(b.get("phone") or "").strip()
-    api_email = str(b.get("email") or "").strip()
-
+    broker = _broker_contact(item.get("brokers"))
     spaces = _item_spaces(item)
-    rng = item.get("leaseRateRange") or {}
-    total_monthly = (rng.get("totalMonthly") or "").strip()
-    # "0" / "$0" 是接口的占位值，不是真的免租 → 当无价处理
-    if re.fullmatch(r"\$?\s*0(?:\.0+)?", total_monthly.replace(",", "")):
-        total_monthly = ""
-    per_sf = (rng.get("perSqftAnnual") or "").strip()
-
-    # 面积：优先最小的可租套间（整栋面积会把预算内小套间算死）
-    sizes = [int(s["size"]) for s in spaces if str(s.get("size", "")).isdigit()]
-    area = str(min(sizes)) if sizes else ""
-
-    # 价格文案优先用「套间级月租」（可靠）：range.totalMonthly 有脏数据
-    # —— 实测 4016 Bishop Ln 的 range 写 $27,405,000/月，而同一条的套间月租是 $4,500
-    ms = sorted({s["monthly"] for s in spaces if s.get("monthly")})
+    rng = item.get("leaseRateRange")
+    rng = rng if isinstance(rng, dict) else {}
+    total_monthly = _single_value(rng, "totalMonthly")
+    per_sf = _single_value(rng, "perSqftAnnual")
+    priced = [s for s in spaces if s["monthly"]]
+    area = min(priced, key=lambda s: s["monthly"])["size"] if priced else ""
+    ms = sorted({s["monthly"] for s in priced})
     price = ""
     if ms:
-        price = (f"${ms[0]:,.0f}–${ms[-1]:,.0f}/月" if len(ms) > 1
-                 else f"${ms[0]:,.0f}/月")
+        price = _money(ms[0]) + (f"–{_money(ms[-1])}" if len(ms) > 1 else "") + "/月"
+    elif total_monthly:
+        price = f"{_money(total_monthly)}/月"
     elif per_sf:
         price = f"{_money(per_sf)}/SF/YR"
-    elif total_monthly:
-        price = total_monthly if "/" in total_monthly else f"{_money(total_monthly)}/月"
 
     # 接口的 id 带类型前缀（"lease-1257003"），详情页路由只认纯数字：
     # 直接用会拼成 /lease/properties/lease-1257003/... → Crexi 把它当搜索词，
@@ -624,12 +630,10 @@ def _candidate_from_item(item: dict) -> dict:
     return {
         "address": addr,
         "price": price,
-        "agent": agent,
-        "phone": api_phone if _is_real_phone(api_phone) else "",
-        "email": api_email if _is_real_email(api_email) else "",
+        **broker,
         "area": area,
-        "undisclosed": not bool(spaces and any(s.get("monthly") for s in spaces)
-                                or total_monthly),
+        "undisclosed": not bool(priced or total_monthly),
+        "price_uncertain": not bool(priced or total_monthly),
         "listing_url": url,
         "spaces": spaces,          # 接口已带套间级月租 → 无需开详情页
     }
@@ -673,7 +677,6 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
     接口失效（非 200 / 解析失败）时自动回退到旧搜索页解析，保证不断流。
     """
     import json as _json
-    import math
 
     page_no = max(int(page or 1), 1)
     size = _API_PAGE_SIZE
@@ -741,8 +744,7 @@ def candidates_from_urls(urls: list) -> dict:
                 browser.goto_retry(pg, u, timeout=60000, wait=6000)
                 shot_path = shot_path or browser.shot(pg, "manual_crexi")
                 cand = _detail_candidate(pg, u)
-                if cand["address"]:
-                    cand.pop("spaces", None)
+                if cand.get("address"):
                     candidates.append(cand)
             except Exception:
                 continue
@@ -786,7 +788,7 @@ def fetch_broker_info(listing_url: str) -> dict:
 
     顺带取图：价格过关后直接下这些 URL，省掉再开一次同一张详情页（约 10s/条）。
     """
-    info = {"price": "", "agent": "", "phone": "", "email": "", "area": "",
+    info = {"address": "", "price": "", "agent": "", "phone": "", "email": "", "area": "",
             "spaces": [], "photo_urls": []}
     if not listing_url:
         return info
@@ -809,8 +811,14 @@ def fetch_broker_info(listing_url: str) -> dict:
             if "just a moment" in title or "checking your browser" in title:
                 pass    # 过渡页：继续等它放行（最多到 22s）
             pg.wait_for_timeout(1000)
+        if not ready and ("just a moment" in title or "checking your browser" in title):
+            return {**info, "blocked": True}
         cand = _detail_candidate(pg, listing_url)
-        for k in ("price", "agent", "area", "phone", "email"):
+        if not cand:
+            info["gone"] = True  # 已重定向，禁止后续步骤重开错页采图。
+            return info
+        info["price_uncertain"] = cand["price_uncertain"]
+        for k in ("address", "price", "agent", "area", "phone", "email"):
             info[k] = cand.get(k, "")
         info["spaces"] = cand.get("spaces") or []
         # 图片多为懒加载：轻滚一屏再取 URL（实测 800ms 大图基本齐）
@@ -821,15 +829,36 @@ def fetch_broker_info(listing_url: str) -> dict:
             pass
         info["photo_urls"] = _photo_urls(pg)
     except Exception:
-        pass
+        info["status"] = "fail"
     finally:
         browser.safe_close(pg)
     return info
 
 
 def store_norm(addr: str) -> str:
+    """跨源核对仅去明确标出的房号和楼层，保留 Highway 31、County Road 42 等路号。"""
     from .. import store
-    return store.normalize(addr)
+    street = re.sub(r"\b(?:suite|ste|room|rm|unit|apt)\b\.?\s*#?\s*[\w-]+", " ", addr, flags=re.I)
+    street = re.sub(r"\b(?:\d+(?:st|nd|rd|th)?\s*(?:floor|fl)|(?:floor|fl)\s*\d+)\b",
+                    " ", street, flags=re.I)
+    return " ".join(store._SUFFIX_MAP.get(t, t) for t in store.normalize_precise(street).split())
+
+
+def _building_parts(address: str) -> tuple | None:
+    """忽略可选街区和房号，街道、城市、州必须明确；邮编另行核对。"""
+    parts = [p.strip() for p in str(address or "").split(",") if p.strip()]
+    if len(parts) < 3 or not re.match(r"^\d+\S*\s+\S+", parts[0]):
+        return None
+    state = re.fullmatch(r"([A-Z]{2})(?:\s+(\d{5})(?:-\d{4})?)?", parts[-1], re.I)
+    if not state:
+        return None
+    return store_norm(parts[0]), parts[-2].casefold(), state[1].upper(), state[2]
+
+
+def same_building(a: str, b: str) -> bool:
+    left, right = _building_parts(a), _building_parts(b)
+    return bool(left and right and left[:3] == right[:3]
+                and (not left[3] or not right[3] or left[3] == right[3]))
 
 
 def lookup_suites_by_address(address: str) -> dict:
@@ -839,19 +868,17 @@ def lookup_suites_by_address(address: str) -> dict:
     会误杀预算内的小套间（整层 1,440 SF 超预算 ≠ 里面的 Ste 302A 336 SF 超预算）。
     Crexi 接口直接给 leaseDetails[].totalMonthly，不用开详情页就能拿到套间价。
 
-    地址匹配：先精确（归一化后相同，含楼栋级去 Suite）；没有则退而求其次
-    取「同门牌号」的唯一结果。返回 {"spaces": [...], "listing_url": ...}，
-    查不到返回 {}（pipeline 按原逻辑继续）。"""
+    只使用同一楼栋的挂牌，不按门牌号猜测。允许仅找到经纪人信息的结果。"""
     import json as _json
     q = (address or "").strip()
-    if not q:
+    if not _building_parts(q):
         return {}
     try:
         pg = _api_page()
     except Exception:
         return {}
     parts = [p.strip() for p in q.split(",") if p.strip()]
-    query = ", ".join(parts[:2]) if len(parts) >= 2 else q   # 街址+城市，尾巴邮编反而降命中
+    query = f"{parts[0]}, {parts[-2]}"  # 街址+城市，跳过中间可选的街区名
     payload = {
         "excludeFilters": [], "excludeSort": [], "ids": [], "boundingBox": None,
         "filters": {"address": {"mode": "Include",
@@ -868,29 +895,17 @@ def lookup_suites_by_address(address: str) -> dict:
         data = _json.loads(res.get("text") or "{}")
     except Exception:
         return {}
-    from .. import store as _store
-    target = _store.normalize(q)
-    if not target:
-        return {}
-    t_street = target.split()[0]
-    exact, same_street = None, None
+    best = None
     for it in data.get("items") or []:
-        try:
-            cand = _candidate_from_item(it)
-        except Exception:
+        if not isinstance(it, dict):
             continue
-        if not cand.get("spaces"):
+        cand = _candidate_from_item(it)
+        if not same_building(q, cand["address"]):
             continue
-        na = _store.normalize(cand.get("address") or "")
-        if not na:
-            continue
-        if na == target:
-            exact = cand
+        if best is None or cand["spaces"]:
+            best = cand
+        if any(s["monthly"] for s in cand["spaces"]):
             break
-        if same_street is None and na.split()[0] == t_street:
-            same_street = cand     # 同门牌号兜底（同街号不同 Suite 常见）
-    best = exact or same_street
     if not best:
         return {}
-    return {"spaces": best["spaces"], "listing_url": best.get("listing_url", ""),
-            "address": best.get("address", "")}
+    return {key: best[key] for key in ("spaces", "listing_url", "address", "agent", "phone", "email")}

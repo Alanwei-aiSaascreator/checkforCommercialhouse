@@ -2,16 +2,17 @@
 
 返回候选结构（pipeline 约定）：
   candidates: [{address, price, agent, phone, email, area, listing_url}]
-价格/经纪人/面积在卡片缺失时由 pipeline 调 fetch_broker_info 去详情页补抓。
+自动任务读取搜索卡片，手动链接直接读取详情页。
 """
 import json
+import math
 import random
 import re
 import threading
 import time
 
 from .. import browser, config
-from . import paginate
+from . import listing_access, paginate
 
 _BASE = "https://www.loopnet.com"
 # 分页条明写 "Page 4 of 19"（真值，不需要二分探测），只在越界时用它兜第二道底：
@@ -44,102 +45,59 @@ def _slug(city: str, state: str) -> str:
     return s
 
 
-_PRICE_TOKEN = re.compile(
-    r"\$\s*[\d,]+(?:\.\d+)?"
-    r"(?:\s*-\s*\$?\s*[\d,]+(?:\.\d+)?)?"
-    r"(?:\s*(?:/\s*(?:month|mo|year|yr)|/?\s*sf\s*/\s*(?:year|yr|month|mo)"
-    r"|per\s+month|per\s+year))?",
-    re.I)
-
-
-# "Rental Rate: $6.84 SF/YR" / "Lease Rate - $21.00" 这类带标签的字段最可信
-_PRICE_LABEL_RE = re.compile(
-    r"(?:rental\s+rate|lease\s+rate|asking\s+rate|\brate\b|\brent\b)\s*[:\-]\s*([^\n]{0,40})",
-    re.I)
-# 金额后面跟着这些词，说明不是租金而是描述文本/体量数字
-_PRICE_BAD_TAIL = re.compile(
-    r"^\s*(?:\.\d+\s*)?(?:billion|million|bill\b|thousand|per\s+hour|hour|considera|"
-    r"redevelop|[MBKmbk]\b)", re.I)
-
-
-def _pick_price(text: str) -> str:
-    """从一段文本里挑第一个「像租金」的金额，跳过描述性数字。"""
-    for m in _PRICE_TOKEN.finditer(text or ""):
-        tail = (text or "")[m.end():m.end() + 20]
-        if _PRICE_BAD_TAIL.match(tail):
-            continue
-        return re.sub(r"\s+", " ", m.group(0)).strip()
-    return ""
+_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_AREA_UNIT = r"(?:rentable\s+)?(?:sq\.?\s*ft\.?|sf|square\s*(?:feet|foot))"
+_QUOTE = re.compile(
+    rf"\$\s*({_NUMBER})\s*(?:USD\s*)?"
+    rf"(?:(?:/|per\s+)?\s*({_AREA_UNIT})\s*)?"
+    r"(?:/|per\s+)\s*(mo(?:nth(?:ly)?)?|yr|year(?:ly)?|月)", re.I)
+_RENT_LABEL = re.compile(
+    r"^(?:rental rate|lease rate|asking rate|rate|rent|for lease)(?:\s+-\s+|\s*[:|]?\s*)", re.I)
+# 报价可能分行；保留范围两端和起价限定词，不可单独截取其中一端。
+_QUALIFIER = re.compile(
+    r"(?:\b(?:from|starting(?:\s+at)?|up to|as low as|minimum|to|per (?:person|seat|desk))"
+    r"\s*:?|(?<!-)[-–—−+])\s*$", re.I)
+_TRAILING = re.compile(
+    r"^[([]?\s*(?:[-–—−+](?!-)|to\b|(?:and|or)\s+(?:up|above|more|higher)\b|"
+    r"starting(?:\s+at)?\b|from\b|(?:per\s+|/)\s*\w+)", re.I)
+_FEE_LABEL = re.compile(r"(?:parking|cam|maintenance|additional rent|fee|deposit|taxes)\s*:?$", re.I)
 
 
 def _parse_price(text: str) -> str:
-    """抓价格文案：优先读 "Rental Rate / Lease Rate / Rate / Rent" 后的金额，
-    否则取第一个非描述性的「金额 + 单位」。
-
-    排除的坑（都是实测踩到的）：
-      - "$1.5 billion in considera..."、"$30M redevelopment"（描述里的体量数字）
-      - "$85 per hour."（不是租金）
-      - "$91,572\\t\\nWarehouse Employees"（旧正则 \\s* 跨行把标题吞进来）
-    """
-    text = text or ""
-    for m in _PRICE_LABEL_RE.finditer(text):
-        token = _pick_price(m.group(1))
-        if token:
-            return token
-    return _pick_price(text)
+    """保留完整报价。多个金额、单位不清或有附加条件时，留给核价环节判为未知。"""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    quotes = []
+    for i, line in enumerate(lines):
+        if not re.search(r"\$\s*\d", line):
+            continue
+        if re.search(r"\$\s*[\d,.]+\s*(?:billion|million|thousand|[mbk]|per hour)\b", line, re.I):
+            continue
+        quote = _RENT_LABEL.sub("", line)
+        if i and (_QUALIFIER.search(lines[i - 1]) or _FEE_LABEL.search(lines[i - 1])):
+            quote = lines[i - 1] + " " + quote
+        if i + 1 < len(lines) and _TRAILING.match(lines[i + 1]):
+            quote += " " + lines[i + 1]
+        if quote not in quotes:
+            quotes.append(quote)
+    return " | ".join(quotes)
 
 
 def monthly_price(price_text: str, area: str = "") -> float | None:
-    """把 LoopNet 价格文案换算成「每月总租金」，用于价格区间硬约束。
-
-    LoopNet 出租房源价格有几种口径：
-      - $X /SF/YR（每平方英尺每年）→ X × 面积 ÷ 12
-      - $X /YR（每年总价）→ X ÷ 12
-      - $X /MO 或无单位 → 原值
-    返回 None 表示无法判断（不参与区间过滤）。"""
-    m = re.search(r"\$\s*([\d,]+(?:\.\d+)?)", price_text or "")
-    if not m:
+    """只换算完整单一报价。按平方英尺报价还需唯一面积，不能推测周期或取区间端点。"""
+    # 结果导出时流水线会在原报价末尾注明所选套间。
+    price = re.sub(r"（[^（）]*\d+ SF）$", "", str(price_text or "").strip())
+    quote = _QUOTE.fullmatch(price)
+    if not quote:
         return None
-    try:
-        val = float(m.group(1).replace(",", ""))
-    except ValueError:
-        return None
-    low = (price_text or "").lower()
-    # 面积只接受「数字 / 数字 + SF 等单位」；OfficeSpace 会把人数写进面积列
-    # （"20 PPL"），强行抽数字会变成 20 SF 去乘单价，必须拒绝
-    area_n = 0.0
-    m_area = re.fullmatch(r"\s*([\d,]+(?:\.\d+)?)\s*(?:sq\.?\s*ft|sqft|sf|square\s*feet)?\s*",
-                          str(area or ""), re.I)
-    if m_area:
-        try:
-            area_n = float(m_area.group(1).replace(",", ""))
-        except ValueError:
-            area_n = 0.0
-    # 每平方英尺口径：必须结合面积才能得到「该房源总月租」
-    #   总月租 = 每英尺价格 × 面积 ÷ 12（$/SF/YR）
-    #   总月租 = 每英尺价格 × 面积      （$/SF/MO）
-    # 注意 sqft / sq ft / square feet 都要算进来：只写 "sf/mo" 会漏掉
-    # "$4.50/sqft/mo"（CBRE 卡片的默认口径），落到下面的 "$/SF 按年" 分支，
-    # 把月租算成 1/12，$6,165/月的房源会被判成 $514/月而误放行（实测踩坑）。
-    _sq = r"(?:sq\.?\s*ft|sqft|square\s*(?:feet|foot)|sf)"
-    if re.search(rf"{_sq}\s*/\s*(?:mo|month|monthly)(?![a-z])", low):
-        return val * area_n if area_n else None
-    if re.search(rf"{_sq}\s*/\s*(?:yr|year|annual)", low):
-        return val * area_n / 12 if area_n else None
-    # "$6 per rentable square" / "$30 per square foot" 同样是每英尺单价（LoopNet 惯例按年）
-    if re.search(r"(?:per|/)\s*(?:rentable\s+)?(?:square(?:\s*(?:foot|feet))?|sq\.?\s*ft|sf)\b", low):
-        return val * area_n / 12 if area_n else None
-    if re.search(r"/\s*sf\b", low):          # 只写 $/SF（LoopNet 惯例是每年）
-        return val * area_n / 12 if area_n else None
-    if "/yr" in low or "per year" in low or "annual" in low:
-        return val / 12
-    if "/mo" in low or "per month" in low or "monthly" in low:
-        return val
-    if val < 100:
-        # "$6" 这种没单位的小数字，几乎都是被截断的 $/SF/YR 单价，
-        # 当成"月租 $6"会把超预算房源放进来 → 判为无法判断，转人工
-        return None
-    return val
+    amount = float(quote[1].replace(",", ""))
+    if quote[2]:
+        size = re.fullmatch(rf"\s*({_NUMBER})\s*(?:{_AREA_UNIT})?\s*", str(area or ""), re.I)
+        if not size:
+            return None
+        amount *= float(size[1].replace(",", ""))
+    if quote[3].lower().startswith("y"):
+        amount /= 12
+    return amount if math.isfinite(amount) and amount > 0 else None
 
 
 def _parse_address(text: str, city: str, state: str) -> str:
@@ -148,77 +106,43 @@ def _parse_address(text: str, city: str, state: str) -> str:
         line = line.strip()
         if re.match(r"^\d{1,6}\s+\w", line) and re.search(
                 r"\b(st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|wy|way|"
-                r"hwy|highway|pkwy|parkway|ln|lane|ct|court|cir|circle|pl|place|ter)\b",
+                r"hwy|highway|pkwy|pky|parkway|ln|lane|ct|court|cir|circle|pl|place|ter)\b",
                 line, re.I):
             if state.lower() in line.lower() or city.lower() in line.lower() or "," in line:
                 return line
     return ""
 
 
-_AREA_UNIT = (r"(?:sq\.?\s*ft|sqft|sf|sq\s*ft|square\s*(?:feet|foot)|"
-              r"rentable\s+square\s*(?:feet|foot))")
-_AREA_RANGE_RE = re.compile(
-    rf"(?<![.\d$])(\d[\d,]*)\s*-\s*\$?\s*(\d[\d,]*)\s*{_AREA_UNIT}\b", re.I)
-# "14K SF" / "2.5k sq ft"
-_AREA_K_RE = re.compile(rf"(?<![.\d$])(\d+(?:\.\d+)?)\s*[kK]\s*{_AREA_UNIT}\b", re.I)
-# "0.5 acre" / "2.3 acres"（1 acre ≈ 43,560 SF）
-_ACRE_RE = re.compile(r"(?<![.\d$])(\d+(?:\.\d+)?)\s*(?:acres?|ac)\b", re.I)
-_SQFT_PER_ACRE = 43560
-_AREA_RE = re.compile(rf"(?<![.\d$])(\d[\d,]*)\s*{_AREA_UNIT}\b", re.I)
-# 紧跟在数字后的 "/YR"、"SF/YR"、"/MO" 是单价单位，不是面积
-_PRICE_SUFFIX_RE = re.compile(r"\s*/\s*(?:sf\s*/?\s*)?(?:yr|year|mo|month)\b", re.I)
-# 带标签的面积字段最可信："Available Space: 14,000 SF" / "Building Size - 2.5 acres"
-_AREA_LABEL_RE = re.compile(
-    r"(?:available\s+space|available\s+sf|total\s+space|building\s+size|"
-    r"rentable\s+(?:area|space)|\bsize\b)\s*[:\-]?\s*([^\n]{0,30})", re.I)
+_AREA_RE = re.compile(rf"({_NUMBER})\s*(k?)\s*{_AREA_UNIT}\b", re.I)
+_AVAILABLE_AREA = re.compile(
+    r"^(?:available (?:space|sf)|space available|rentable (?:area|space)|size|1 space)"
+    r"(?:\s+-\s+|\s*[:|•]?\s*)", re.I)
+_OFFICE_SUFFIX = re.compile(r"\s+(?:of\s+)?office space(?: available| for lease)?$", re.I)
 
 
-def _parse_area(text: str) -> str:
-    r"""面积（SF）：从网站文案里抓 "1,234 SF" / "678 SqFt" / "1200 sq ft"。
-
-    重要：这是**网页文本解析**，不是 AI 估算。单价 "$42 SF/YR" 里的 42 必须排除，
-    否则 42 会被当成 42 SF 面积，进而把月租算成 42×42/12≈$147，让超预算房源混进来。
-    区间 "3,000 - 5,000 SF" 取上限（宁可按大面积算租金，避免低估）。"""
-    # 带标签的字段最可信："Available Space: 14,000 SF" / "Building Size - 2.5 acres"
-    for lab in _AREA_LABEL_RE.finditer(text or ""):
-        val = _parse_area_plain(lab.group(1))
-        if val:
-            return val
-    return _parse_area_plain(text)
-
-
-def _parse_area_plain(text: str) -> str:
-    """不带标签的面积解析（被 _parse_area 复用）。"""
-    m = _AREA_RANGE_RE.search(text or "")
-    if m:
-        a, b = m.group(1).replace(",", ""), m.group(2).replace(",", "")
-        try:
-            return str(max(int(a), int(b)))
-        except ValueError:
-            pass
-    # "14K SF" → 14000
-    m = _AREA_K_RE.search(text or "")
-    if m:
-        try:
-            return str(int(round(float(m.group(1)) * 1000)))
-        except ValueError:
-            pass
-    for m in _AREA_RE.finditer(text or ""):
-        head = (text or "")[max(0, m.start() - 2):m.start()]
-        tail = (text or "")[m.end():m.end() + 14]
-        if head.rstrip().endswith("$"):        # "$42 SF"
+def _parse_area(text: str, *, labeled_only: bool = False) -> str:
+    """面积必须唯一。整栋面积、区间及价格中的 SF 均不能用作套间面积。"""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    sizes = set()
+    for i, line in enumerate(lines):
+        if "$" in line or not _AREA_RE.search(line):
             continue
-        if _PRICE_SUFFIX_RE.match(tail):       # "42 SF/YR"、"42 SF/MO"
+        prev = lines[i - 1] if i else ""
+        if re.search(r"(?:building|property|lot) size|max contiguous", line, re.I) or re.fullmatch(
+                r"(?:(?:total )?(?:building|property|lot) size|max contiguous)\s*:?", prev, re.I):
             continue
-        return m.group(1).replace(",", "").rstrip(".")
-    # "0.5 acre" → 21780 SF（只在地块面积语境里出现，放最后兜底）
-    m = _ACRE_RE.search(text or "")
-    if m:
-        try:
-            return str(int(round(float(m.group(1)) * _SQFT_PER_ACRE)))
-        except ValueError:
-            pass
-    return ""
+        if labeled_only and not (_AVAILABLE_AREA.match(line) or _AVAILABLE_AREA.fullmatch(prev)):
+            continue
+        if _QUALIFIER.search(prev) or (i + 1 < len(lines) and _TRAILING.match(lines[i + 1])):
+            return ""
+        match = _AREA_RE.fullmatch(_OFFICE_SUFFIX.sub("", _AVAILABLE_AREA.sub("", line)))
+        if not match:
+            return ""
+        value = float(match[1].replace(",", "")) * (1000 if match[2] else 1)
+        if not value.is_integer() or value <= 0:
+            return ""
+        sizes.add(str(int(value)))
+    return sizes.pop() if len(sizes) == 1 else ""
 
 
 def _parse_phone(text: str) -> str:
@@ -271,30 +195,16 @@ def _detail_candidate(page, url: str, city: str = "", state: str = "") -> dict:
     }
 
 
-# 主配置带 Crexi 登录态、已被 Akamai 记住：实测同一出口 IP 下主配置直接
-# Access Denied，干净配置正常 200。LoopNet 全程走独立配置目录。
+# cross_lookup 仍使用原有共享配置。本站列表和手动详情单独打开。
 _PROFILE = "chrome_profile_feeds"
 
-_BLOCK_KEYWORDS = ("are you a robot", "access denied", "unusual traffic", "captcha",
-                   "too many requests")
-# 页码越界时 LoopNet 的 404 文案
-_NOT_FOUND_KEYWORDS = ("we can't find what you're looking for", "might have been moved",
-                       "page not found")
-
-# ---- 请求节流（Akamai 速率阈值）----
-# 实测现象：前几个列表页/详情页都正常，跑到第 7~10 个请求起稳定 Access Denied。
-# 说明触发的不是 IP 段封禁而是**速率/节奏**判定。只在"被拒后重试"里加等待没用，
-# 必须在每次请求之前排队，把节奏压到阈值以下。
+# 保留原有的跨任务请求间隔和本地统计。
 _MIN_GAP = 12.0       # 相邻两次请求的最小间隔（秒）
 _JITTER = 4.0         # 随机抖动，避免固定间隔本身成为机器特征
 _BURST = 3            # 连续请求达到该次数后插入一次长冷却
 _COOL = 90.0          # 长冷却时长（秒）
-# 改架构：LoopNet 只出候选、不抓详情页。Akamai 额度实测 ~7~10 次/天（见 _MIN_GAP
-# 注释），全留给搜索页出候选；详情字段（价格/套间/电话/经纪人）改走 Crexi 接口
-# + 交叉查询的 Crexi 通道。fetch_broker_info 据此直接返回 skipped，不开任何详情页。
+# 自动流程只抓搜索页，详情字段由流水线的现有交叉查询补充。
 NO_DETAIL_PAGE = True
-# 当日请求/被拦次数落盘：Akamai 的额度按「出口 IP + 天」累计，跨任务、跨重启都算，
-# 只放内存的话重启一次就归零，等于反复把已经烧掉的配额再撞一遍。
 _STATE = config.DATA_DIR / "loopnet_state.json"
 _throttle_lock = threading.Lock()
 _last_req = {"t": 0.0, "n": 0}
@@ -319,11 +229,7 @@ def _save_state(d: dict) -> None:
 
 
 def _throttle() -> None:
-    """请求前排队：最小间隔 + 随机抖动 + 每 N 次长冷却。
-
-    当天被拦次数越多，节奏放得越慢（Akamai 的惩罚有累积性：同一 IP 反复触发
-    后，阈值会越来越低）。time.sleep 放在锁内，多线程并发也能串行化。
-    """
+    """串行限制请求，记录拒绝次数以延长后续间隔。"""
     with _throttle_lock:
         st = _load_state()
         factor = 1 + min(int(st.get("blocks", 0)), 3) * 0.6      # 最多放慢到 2.8 倍
@@ -339,37 +245,11 @@ def _throttle() -> None:
         _save_state(st)
 
 
-def _cool_down(sec: float = 180.0) -> None:
-    """命中拦截后的冷却。Akamai 的惩罚有衰减期，立刻重试只会继续被拒，
-    还会把惩罚窗口拉长；先停够再回去，成功率明显更高。同时记一次 block，
-    让后续请求自动进一步降速。"""
+def _record_block() -> None:
     with _throttle_lock:
-        _last_req["n"] = 0
         st = _load_state()
         st["blocks"] = int(st.get("blocks", 0)) + 1
         _save_state(st)
-        browser.interruptible_sleep(sec + random.uniform(0, 10))
-        _last_req["t"] = time.time()
-
-
-def _blocked(page) -> bool:
-    try:
-        body = page.evaluate("() => document.body.innerText").lower()
-    except Exception:
-        return False
-    return any(k in body for k in _BLOCK_KEYWORDS)
-
-
-def _warmup(page) -> None:
-    """首页预热：先落主页再进深层 URL，模拟真人浏览路径，
-    降低 Akamai 对"直开深层链接"的 bot 评分拦截概率。"""
-    try:
-        browser.goto_retry(page, _BASE + "/", timeout=45000, wait=4000, retries=1)
-        # 轻微滚动，模拟人类停留
-        page.mouse.wheel(0, 600)
-        page.wait_for_timeout(1500)
-    except Exception:
-        pass
 
 
 def _search_url(city: str, state: str, price_min: int, price_max: int, page_no: int) -> str:
@@ -406,88 +286,28 @@ def _parse_total_pages(page) -> int:
 
 def search_candidates(city: str, state: str, price_min: int, price_max: int,
                       limit: int = 6, tag: str = "search", page: int = 1) -> dict:
-    """按城市/州/价格区间搜索 LoopNet 出租房源（page 为结果页页码）。
-
-    返回 total_pages：LoopNet 该搜索条件下的真实总页数，供流水线随机抽页。
-    反爬策略：首页预热 → 搜索页；命中 Access Denied 时预热后重试一次。
-    注意：LoopNet（Akamai）会拦截非美国 IP——需开启系统代理（美国节点，
-    如 Clash Verge 凤凰城）。
-    """
+    """直接打开搜索页，确认有挂牌后再解析分页。"""
     page_no = max(int(page or 1), 1)
     url = _search_url(city, state, price_min, price_max, page_no)
-    # 必须用独立配置：主配置 chrome_profile 带 Crexi 登录态，已被 Akamai 记住，
-    # 实测同一代理下主配置 Access Denied / 干净配置正常 200（见 browser.new_page_in）
-    page = browser.new_page_in(_PROFILE)
-    blocked = False
-    total_pages = 0
+    page = None
     try:
+        page = browser.new_listing_page()
         _throttle()
-        _warmup(page)
-        _throttle()
-        browser.goto_retry(page, url, timeout=45000, wait=6000)
-        search_shot = browser.shot(page, f"{tag}_loopnet")
-        body = page.evaluate("() => document.body.innerText").lower()
-        blocked = any(k in body for k in _BLOCK_KEYWORDS)
-        if blocked:
-            # 速率触发（不是 IP 段封禁）：先冷够再重试，立刻重试只会继续被拒
-            _cool_down(180)
-            _throttle()
-            _warmup(page)
-            _throttle()
-            browser.goto_retry(page, url, timeout=45000, wait=8000, retries=1)
-            search_shot = browser.shot(page, f"{tag}_loopnet_retry") or search_shot
-            body = page.evaluate("() => document.body.innerText").lower()
-            blocked = any(k in body for k in _BLOCK_KEYWORDS)
-        if blocked:
-            ip = browser.exit_ip()
-            st = _load_state()
-            return {"status": "fail",
-                    "message": "LoopNet 拦截（Access Denied/Akamai）：冷却 180s 后重试仍被拒"
-                               f"（今日已请求 {st.get('reqs', 0)} 次、被拦 {st.get('blocks', 0)} 次）。"
-                               "这是按出口 IP 累计的速率/额度限制，不是代码问题，"
-                               "继续跑只会把惩罚窗口拉长"
-                               + (f"；当前出口 IP {ip}" if ip else "")
-                               + "。建议今天先别跑 LoopNet（换 Crexi / CommercialSearch 出量），"
-                                 "隔 30 分钟以上或换美国节点再试"
-                                 "（状态落在 data/loopnet_state.json，可手动删除以重置计数）",
-                    "candidates": [], "screenshot": search_shot or "", "total_pages": 0}
-        # 第 1 页 404 先重试一次：Akamai 抖一下也会返回 404，
-        # 只有连试两次都 404 才能判定"这个搜索地区不存在"
-        if page_no == 1 and any(k in body for k in _NOT_FOUND_KEYWORDS):
-            page.wait_for_timeout(2000)
-            _throttle()
-            _warmup(page)
-            _throttle()
-            browser.goto_retry(page, url, timeout=45000, wait=6000, retries=1)
-            search_shot = browser.shot(page, f"{tag}_loopnet_retry") or search_shot
-            body = page.evaluate("() => document.body.innerText").lower()
-        # 页码超出真实总页数时 LoopNet 返回 404 页（"we can't find what you're
-        # looking for"）：明确告知上层，避免把 404 当成"本页没有候选"继续抽。
-        if any(k in body for k in _NOT_FOUND_KEYWORDS):
-            # 第 1 页就 404 = 这个搜索地区本身不存在（LoopNet 只支持城市级，
-            # 实测 "ALASKA, AK" / "alaska" 都是 404，"anchorage-ak" 才有结果）
-            if page_no == 1:
-                return {"status": "fail",
-                        "message": f"LoopNet 找不到 {city}, {state} 的搜索结果：只支持城市级搜索，"
-                                   f"请填具体城市（如 Anchorage），不要填州名/地区名",
-                        "candidates": [], "screenshot": search_shot or "",
-                        "total_pages": 0, "not_found": True}
-            return {"status": "warn",
-                    "message": f"LoopNet 第 {page_no} 页不存在（已超出真实总页数）",
-                    "candidates": [], "screenshot": search_shot or "",
-                    "total_pages": max(page_no - 1, 0), "not_found": True}
-        cards = page.evaluate(_LIKING_JS) or []
-        total_pages = _parse_total_pages(page) if cards else 0
+        cards, meta = listing_access.search_page(page, "LoopNet", url, _LIKING_JS,
+                                                 f"{tag}_loopnet")
+        if not cards:
+            if meta.get("blocked"):
+                _record_block()
+            return meta
+        total_pages = _parse_total_pages(page)
         info = paginate.check(page, page_no)
         if page_no > 1 and info["page_ok"] is False:
             return {"status": "warn", "not_found": True, "page_ok": False,
                     "message": f"LoopNet 第 {page_no} 页超出末页"
                                f"（站点回落到第 {info['actual']} 页）",
-                    "candidates": [], "screenshot": search_shot or "",
-                    "total_pages": max(page_no - 1, 0)}
+                    "candidates": [], **meta, "total_pages": max(page_no - 1, 0)}
     except Exception as e:
-        return {"status": "fail", "message": f"LoopNet 访问失败: {e}", "candidates": [],
-                "screenshot": "", "total_pages": 0}
+        return listing_access.navigation_error("LoopNet", e)
     finally:
         browser.safe_close(page)
 
@@ -522,31 +342,44 @@ def search_candidates(city: str, state: str, price_min: int, price_max: int,
            if candidates else
            f"LoopNet 第 {page_no} 页未解析到候选地址（卡片结构可能变化，已留档搜索页截图）")
     return {"status": "pass" if candidates else "warn", "message": msg,
-            "candidates": candidates, "screenshot": search_shot or "",
+            "candidates": candidates, **meta,
             "total_pages": total_pages, "page_ok": True}
 
 
 def candidates_from_urls(urls: list) -> dict:
     """手动房源链接兜底：逐条打开详情页解析候选。"""
     candidates = []
-    page = browser.new_page_in(_PROFILE)
+    page = None
     shot = ""
     try:
-        _throttle()
-        _warmup(page)
+        page = browser.new_listing_page()
         for u in urls:
             u = u.strip()
             if not u:
                 continue
             try:
                 _throttle()
-                browser.goto_retry(page, u, timeout=45000, wait=5000)
-                shot = shot or browser.shot(page, "manual_loopnet")
+                response = browser.goto_retry(page, u, timeout=20000, wait=5000, retries=0,
+                                              return_response=True)
+                status = response.status if response else None
+                error = listing_access.check_access("LoopNet", status, "", "")
+                if not error:
+                    error = listing_access.check_access("LoopNet", status, page.title(),
+                                                        page.evaluate("() => document.body.innerText"))
+                if error:
+                    if error.get("blocked"):
+                        _record_block()
+                        denied = browser.shot(page, "manual_loopnet_denied", pending_fonts=True)
+                        return {**error, "candidates": candidates, "screenshot": denied}
+                    continue
+                shot = shot or browser.shot(page, "manual_loopnet", pending_fonts=True)
                 cand = _detail_candidate(page, u)
                 if cand["address"]:
                     candidates.append(cand)
             except Exception:
                 continue
+    except Exception as e:
+        return listing_access.navigation_error("LoopNet", e)
     finally:
         browser.safe_close(page)
     return {"status": "pass" if candidates else "warn",
@@ -562,10 +395,9 @@ _SPACES_JS = r"""
         if (cells.length < 3) continue;
         const joined = cells.join(" ");
         if (/^space/i.test(cells[0]) && /size/i.test(joined)) continue;   // 表头
-        const sizeIdx = cells.findIndex(c => /^[\d,.]+\s*(SF|sq\.?\s*ft|sqft)/i.test(c));
-        const rateIdx = cells.findIndex(c => /^\$/.test(c));
-        if (sizeIdx < 0 || rateIdx < 0) continue;
-        out.push({name: cells[0], size: cells[sizeIdx], rate: cells[rateIdx]});
+        const detail = cells.slice(1).join("\n");
+        if (!/\d[\d,.]*\s*(SF|sq\.?\s*ft)\b/i.test(detail)) continue;
+        out.push({name: cells[0], size: detail, rate: detail});
         if (out.length >= 20) break;
     }
     return out;
@@ -585,18 +417,15 @@ def _parse_spaces(page) -> list:
     for r in rows:
         size = _parse_area(r.get("size", ""))
         rate = _parse_price(r.get("rate", ""))
-        if not size or not rate:
-            continue
         spaces.append({"name": r.get("name", ""), "size": size, "rate": rate,
-                       "monthly": monthly_price(rate, size)})
+                       "monthly": monthly_price(rate, size) if size else None})
     return spaces
 
 
 def fetch_broker_info(listing_url: str) -> dict:
     """详情页补抓：已停用（NO_DETAIL_PAGE）。
 
-    改架构后 LoopNet 不再开详情页——Akamai 额度全留给搜索页出候选（搜索页本身
-    warmup+搜索就要 2 次请求，一天 ~10 次额度只能支撑几个搜索页）。
+    自动任务不再打开 LoopNet 详情页。
     价格/套间由 pipeline 走 Crexi 接口兜底（lookup_suites_by_address），
     电话/经纪人由交叉查询的 Crexi 通道（_via_crexi）补。
     返回 skipped=True 供 pipeline 识别，直接进入 Crexi 兜底分支，不开任何 LoopNet 页面。

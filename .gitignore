@@ -2,11 +2,58 @@
 # 其中 data/config.json 含 Smarty、DeepSeek 密钥与代理地址，绝不能入库
 data/
 
-# 设备三配置包：真实密钥文件只留本地，仓库只放 template
-deploy_device3/config.json
-deploy_device3/setup_env.ps1
-deploy_device3/config_device3.json
-deploy_device3/setup_env_device3.ps1
+# 私有配置及副本，保留可提交的空模板
+.env
+.env.*
+!.env.example
+!.env.template
+/config.json
+/config.json.*
+/config_device*.json
+/config_device*.json.*
+/setup_env*.ps1
+/setup_env*.ps1.*
+!/setup_env.template.ps1
+config.local.*
+config.*.local.*
+secrets.json
+secrets.*.json
+secrets.json.*
+secrets.*.json.*
+credentials.json
+credentials.*.json
+credentials.json.*
+credentials.*.json.*
+deploy_device3/config*.json
+deploy_device3/config*.json.*
+!deploy_device3/config.template.json
+deploy_device3/setup_env*.ps1
+deploy_device3/setup_env*.ps1.*
+!deploy_device3/setup_env.template.ps1
+
+# 证书、私钥和密钥库
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+*.cer
+id_rsa
+id_ed25519
+
+# 运行数据副本及浏览器登录状态
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+chrome_profile*/
+cookies.txt
+cookies.json
+storage_state.json
 
 # Python
 .venv/
@@ -15,6 +62,8 @@ __pycache__/
 
 # 本地日志
 *.log
+*.log.*
+logs/
 
 # 临时探针脚本
 _test_*.py
@@ -25,4 +74,4 @@ _probe_*.py
 .idea/
 Thumbs.db
 .DS_Store
-docs/node_modules/ 
+docs/node_modules/

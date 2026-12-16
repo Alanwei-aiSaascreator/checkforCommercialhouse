@@ -1,11 +1,8 @@
 """跨数据源交叉查询：按地址在其它平台找同楼盘挂牌，补经纪人电话/邮箱。
 
-背景：Crexi / CommercialCafe 等源未登录或站点结构性原因拿不到电话（Crexi
-免费账号给的是平台统一号 888-273-0423，已按占位语过滤），而 LoopNet 的
-经纪人电话是公开的。同一栋楼常在多家平台同时挂牌 → 拿地址去别家搜同楼盘，
-命中就用别家的联系方式。
+当前只查询 Crexi 的同址挂牌。已有经纪人时，核对姓名和可用的公司信息后再补缺。
 
-LoopNet 通道实现（实测踩坑记录）：
+以下为已停用的 LoopNet 通道实现记录：
   * 直接拼 /search/{地址}/for-lease/ 是 404（LoopNet 搜索路径只认城市段）；
   * 城市搜索页的 ?sk= 关键词参数被静默忽略；
   * 所以走 DuckDuckGo HTML 端点做 site:loopnet.com 站内搜索（返回真实直链、
@@ -192,19 +189,50 @@ def _via_loopnet(address: str, tag: str) -> dict:
     return {}
 
 
+def merge_contact(target: dict, incoming: dict, *, cross_source: bool = False) -> bool:
+    """只补全同一个人的公开联络方式。不能把同楼其他经纪人的电话挂到原姓名下。"""
+    def identity(agent):
+        parts = re.split(r"[（(]", str(agent or "").strip().casefold(), maxsplit=1)
+        return tuple(re.sub(r"[\W_]+", "", part) for part in parts)
+
+    old = identity(target.get("agent"))
+    new = identity(incoming.get("agent"))
+    if old[0] and new[0] and (old[0] != new[0] or (len(old) == len(new) == 2 and old[1] != new[1])):
+        return False
+    if cross_source and not new[0]:
+        return False
+    # 已有匿名联系方式时，除非有相同的联络字段，否则不拼接另一条记录。
+    if not old[0] and (target.get("phone") or target.get("email")) and not any(
+        target.get(k) and target[k] == incoming.get(k) for k in ("phone", "email")
+    ):
+        return False
+    if old[0] and not new[0]:
+        return False
+    changed = False
+    for key in ("agent", "phone", "email"):
+        value = str(incoming.get(key) or "").strip()
+        if value and not str(target.get(key) or "").strip():
+            target[key] = value
+            changed = True
+    return changed
+
+
 def _via_crexi(address: str) -> dict:
     """Crexi 按地址查同楼盘 → 详情页（登录态下电话可见）。"""
     hit = crexi.lookup_suites_by_address(address)
     url = (hit or {}).get("listing_url") or ""
-    if not url:
-        return {}
-    try:
-        info = crexi.fetch_broker_info(url)
-    except Exception:
-        return {}
-    return {"source": "crexi", "listing_url": url,
-            "agent": info.get("agent") or "", "phone": info.get("phone") or "",
-            "email": info.get("email") or ""}
+    result = {"source": "crexi", "listing_url": url}
+    merge_contact(result, hit or {})
+    if url and not (result.get("phone") and result.get("email")):
+        try:
+            info = crexi.fetch_broker_info(url)
+        except Exception:
+            info = {}  # 详情页不可用时保留接口已确认的字段
+        if info and not info.get("gone") and (
+            not info.get("address") or crexi.same_building(address, info["address"])
+        ):
+            merge_contact(result, info)
+    return result if result.get("phone") or result.get("email") else {}
 
 
 def lookup_contact(address: str, exclude_source: str = "", tag: str = "cross") -> dict:
@@ -218,7 +246,7 @@ def lookup_contact(address: str, exclude_source: str = "", tag: str = "cross") -
         return {}
     if exclude_source != "crexi":
         r = _via_crexi(addr)
-        if r.get("phone"):
+        if r.get("phone") or r.get("email"):
             return r
     return {}
 

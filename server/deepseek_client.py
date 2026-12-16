@@ -238,7 +238,13 @@ def _chat_content(content: list, max_tokens: int) -> str:
             "temperature": 0.1,
             "max_tokens": mt,
         }
-        data = _post_chat(payload, headers, proxies)
+        # HTTP 异常文本可能包含实际中转地址。日志只保留状态码或异常类型。
+        try:
+            data = _post_chat(payload, headers, proxies)
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(f"DeepSeek 请求失败（HTTP {exc.response.status_code}）") from None
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+            raise RuntimeError(f"DeepSeek 请求异常（{type(exc).__name__}）") from None
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
         text = message.get("content") or ""

@@ -296,13 +296,13 @@ def _migrate(con: sqlite3.Connection) -> None:
     cols = {r["name"] for r in con.execute("PRAGMA table_info(records)")}
     if "source" not in cols:
         con.execute("ALTER TABLE records ADD COLUMN source TEXT DEFAULT ''")
+    for col, default in (("price_check", ""), ("price_history", "[]")):
+        if col not in cols:
+            con.execute(f"ALTER TABLE records ADD COLUMN {col} TEXT NOT NULL DEFAULT '{default}'")
     # 三套独立显示 ID（通过/不通过/待人工各自从1编号、删除递补、平时固定不漂移）
     for col in _SEQ_COL.values():
         if col not in cols:
             con.execute(f"ALTER TABLE records ADD COLUMN {col} INTEGER")
-    con.execute("UPDATE records SET seq_pass=NULL, seq_fail=NULL, seq_manual=NULL")
-    for conclusion in _SEQ_COL:
-        _renumber_list(con, conclusion)
     # normalize 规则升级后把存量 address_norm 重新归一（以旧 norm 为源，
     # 不用展示地址，保住 Smarty 缓存 key 的原始挂牌地址语义）。
     # 2026-12-03：裸房号（"Ave 102" / "Highway 1st"）不再残留。
@@ -320,12 +320,8 @@ def _migrate(con: sqlite3.Connection) -> None:
            WHERE conclusion='待人工' AND notes='' AND screenshots='[]'
              AND IFNULL(source,'')=''"""
     )
-    con.execute(
-        """UPDATE records SET conclusion='不通过',
-               notes=CASE WHEN notes='' THEN '历史残留：核查未完成，自动清理'
-                          ELSE notes END
-           WHERE conclusion='核查中' AND IFNULL(source,'')!=''"""
-    )
+    # 仅恢复未结束的流水线记录，不从历史结论或备注推断重试资格。
+    _finish_interrupted(con)
     # 流水线半成品：任务中断时还没跑到判定步骤（无备注/无截图/步骤2都没到），
     # 挂着"待人工"却没有任何可看的信息，同样自动清理。
     con.execute(
@@ -334,6 +330,13 @@ def _migrate(con: sqlite3.Connection) -> None:
            WHERE conclusion='待人工' AND notes='' AND screenshots='[]'
              AND step2='' AND IFNULL(source,'')!=''"""
     )
+    # 启动时不要按物理 ID 重新洗牌。只有旧库缺号、重号或断号才需要补排。
+    for conclusion, col in _SEQ_COL.items():
+        n, distinct, first, last = con.execute(
+            f"SELECT COUNT(*), COUNT(DISTINCT {col}), MIN({col}), MAX({col}) "
+            "FROM records WHERE conclusion=?", (conclusion,)).fetchone()
+        if n and (distinct != n or first != 1 or last != n):
+            _renumber_list(con, conclusion)
 
 
 def init_db() -> None:
@@ -347,22 +350,22 @@ def init_db() -> None:
             con.close()
 
 
-def flush_running_records() -> int:
-    """把仍停留在"核查中"的流水线记录统一改判不通过（工人池任务收尾兜底）。
+def _finish_interrupted(con, record_id=None, note="任务结束，该地址未完成核查") -> int:
+    sql = """UPDATE records SET conclusion='待重试', notes=?
+             WHERE conclusion='核查中' AND IFNULL(source,'')!=''"""
+    if record_id is not None:
+        return con.execute(sql + " AND id=?", (note, record_id)).rowcount
+    return con.execute(sql, (note,)).rowcount
 
-    正常路径：每个工人在自己的 finally 里处理各自在途的记录；
-    这里兜底的是异常中断/漏网的，保证半成品不进人工队列。"""
+
+def flush_running_records(record_id=None, note="任务结束，该地址未完成核查") -> int:
+    """仅标记仍在核查的流水线记录，保留已经完成的判定。"""
     with _lock:
         con = _con()
         try:
-            cur = con.execute(
-                """UPDATE records SET conclusion='不通过',
-                       notes=CASE WHEN IFNULL(notes,'')=''
-                                  THEN '任务结束，该地址未完成核查'
-                                  ELSE notes END
-                   WHERE conclusion='核查中' AND IFNULL(source,'')!=''""")
+            count = _finish_interrupted(con, record_id, note)
             con.commit()
-            return cur.rowcount
+            return count
         finally:
             con.close()
 
@@ -397,9 +400,111 @@ def _find_existing_record_id(con: sqlite3.Connection, address: str,
     return 0
 
 
+# 旧记录没有结构化的筛选条件。只认流水线步骤一产生的价格淘汰文案。
+_OLD_RANGE = re.compile(r"要求\s*\$([\d,]+)\s*[-–—]\s*\$([\d,]+)\s*/月")
+_OLD_LIMIT = re.compile(r"(?:要求\s*≤|是否\s*≤|也已超)\s*\$([\d,]+)\s*/月")
+_UNKNOWN_PRICE = re.compile(
+    r"^(?:全部 \d+ 个套间均未报价|价格面议/未披露|价格无法换算成月租|套间无有效报价或无法换算成月租|"
+    r"单价栏数据异常|套间单价异常|套间报价单位、范围或面积无法核实|报价单位、范围或对应面积无法确认|"
+    r"预算内套间缺少有效面积|详情页被反爬拦截，(?:价格字段缺失|整栋折算))")
+
+
+def _can_retry_price(row, budget) -> bool:
+    if not budget or not row["source"] or row["reviewed"]:
+        return False
+    check = json.loads(row["price_check"] or "{}")
+    if check.get("manual"):
+        return False
+    if row["conclusion"] == "待重试":
+        return True
+    if (row["conclusion"] not in ("不通过", "待核查")
+            or any(row[k] for k in ("step2", "step3", "step4"))):
+        return False
+    low, high = budget
+    if check:
+        if check.get("pending"):
+            return (row["notes"] or "").startswith(("任务结束，该地址未完成核查", "处理异常：",
+                                                    "历史残留：核查未完成", "任务中止/异常，未完成验证",
+                                                    "采用套间 "))
+        if check["budget"] == [low, high]:
+            return False
+        # 价格缺失时，预算变化后允许重新采集。确知报价时只复查新范围能覆盖的房源。
+        return not check["monthly"] or any(low <= m <= high for m in check["monthly"])
+    note = row["notes"] or ""
+    match = _OLD_RANGE.search(note)
+    if match:
+        old_low, old_high = (int(n.replace(",", "")) for n in match.groups())
+    else:
+        limit = _OLD_LIMIT.search(note)
+        old_low, old_high = None, int(limit[1].replace(",", "")) if limit else None
+    if _UNKNOWN_PRICE.match(note):
+        # 老版本有时连上限也没保存。允许首轮补采，之后按结构化预算去重。
+        return old_high is None or high != old_high or (old_low is not None and low != old_low)
+    if not note.startswith(("所有套间均超预算", "已报价套间均不在预算内", "价格超区间")):
+        return False
+    if old_high is not None:
+        return high > old_high or (old_low is not None and low < old_low)
+    return False
+
+
+def _can_claim_price(con, rid, address, listing_url, budget) -> bool:
+    """同链接仍须核实楼栋，且地址与链接不能分别指向两条记录。"""
+    row = con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
+    if not row or not _can_retry_price(row, budget):
+        return False
+    # 与流水线核对详情地址的规则一致，允许卡片多写街区，拒绝邮编或路号冲突。
+    from .steps import crexi
+    if crexi._building_parts(row["address"]) and crexi._building_parts(address):
+        if not crexi.same_building(row["address"], address):
+            return False
+    elif row["address_norm"] != normalize(address):
+        return False
+    if _find_existing_record_id(con, address, listing_url, exclude_id=rid):
+        return False
+    return True
+
+
+def _claim_price_retry(con, rid: int, d: dict) -> int:
+    """在同一个写事务内保存完整旧快照并复用 ID。其他工人只会看到核查中。"""
+    old = dict(con.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone())
+    history = json.loads(old.pop("price_history") or "[]")
+    history.append(old)
+    con.execute(
+        """UPDATE records SET created_at=?,address=?,address_norm=?,listing_url=?,source=?,
+           price=?,area=?,agent=?,phone=?,email=?,step1=?,step2='',step3='',step4='',
+           conclusion='核查中',notes='',reviewed=0,screenshots='[]',price_check='{"pending":true}',price_history=?
+           WHERE id=?""",
+        (datetime.now().isoformat(timespec="seconds"), d["address"], normalize(d["address"]),
+         d.get("listing_url", ""), d.get("source", ""), d.get("price", ""), d.get("area", ""),
+         d.get("agent", ""), d.get("phone", ""), d.get("email", ""), d.get("step1", ""),
+         json.dumps(history, ensure_ascii=False), rid))
+    _renumber_list(con, old["conclusion"])
+    return rid
+
+
+def city_listing_addresses(city: str, budget=None) -> list:
+    """不读取截图和联系信息。核价任务另外标明可重查的旧地址。"""
+    con = _con()
+    try:
+        if budget:
+            rows = con.execute(
+                "SELECT address,source,conclusion,reviewed,step2,step3,step4,price_check,notes FROM records "
+                "WHERE instr(lower(address),lower(?))>0", (city,))
+            entries = [(r["address"], r["source"], _can_retry_price(r, budget)) for r in rows]
+            entries.extend((r[0], "", False) for r in con.execute(
+                "SELECT raw FROM known_addresses WHERE instr(lower(raw),lower(?))>0", (city,)))
+            return entries
+        return con.execute(
+            "SELECT address, source FROM records WHERE instr(lower(address), lower(?)) > 0 "
+            "UNION ALL SELECT raw, '' FROM known_addresses WHERE instr(lower(raw), lower(?)) > 0",
+            (city, city)).fetchall()
+    finally:
+        con.close()
+
+
 def has_record_for_address(address: str, listing_url: str = "",
-                           exclude_id: int = 0) -> bool:
-    """库里是否已有该楼栋/该挂牌链接的核查记录（任何结论都算）。
+                           exclude_id: int = 0, *, budget=None, previous_address="") -> bool:
+    """默认任何结论都去重。采集任务明确传入预算时，允许单独重查价格淘汰项。
 
     为什么必须有这道闸：收录表只在「通过」时写入，待人工/不通过/核查中的
     记录不进收录表——手动重贴链接或任务重跑时，同一地址会再次走全流程
@@ -409,13 +514,16 @@ def has_record_for_address(address: str, listing_url: str = "",
     """
     con = _con()
     try:
-        return _find_existing_record_id(con, address, listing_url, exclude_id) > 0
+        rid = _find_existing_record_id(con, previous_address or address, listing_url, exclude_id)
+        if not rid:
+            return bool(previous_address)
+        return not (budget and _can_claim_price(con, rid, address, listing_url, budget))
     finally:
         con.close()
 
 
-def insert_record(d: dict) -> int:
-    """插入新记录；重复地址/URL 直接返回 0，不新建（工人并发下的最后一道闸）。"""
+def insert_record(d: dict, *, budget=None, previous_address="", attempted_ids=None) -> int:
+    """插入或原子领取复核。持锁登记本任务已处理的 ID，避免重复调用付费接口。"""
     addr = d.get("address", "")
     # 新记录默认"核查中"：流水线跑到判定步骤才会写终局结论。
     # 不再把"待人工"当默认值——否则任务运行中/中断时，半成品记录全堆进人工队列。
@@ -423,8 +531,23 @@ def insert_record(d: dict) -> int:
     with _lock:
         con = _con()
         try:
-            if _find_existing_record_id(con, addr, d.get("listing_url", "")):
-                return 0
+            con.execute("BEGIN IMMEDIATE")
+            url = d.get("listing_url", "")
+            rid = _find_existing_record_id(con, previous_address or addr, url)
+            if previous_address or rid:
+                if attempted_ids is not None and rid in attempted_ids:
+                    return 0
+                if not budget or conclusion != "核查中" or not _can_claim_price(con, rid, addr, url, budget):
+                    return 0
+                old_addr = con.execute("SELECT address FROM records WHERE id=?", (rid,)).fetchone()[0]
+                for key in {addr, old_addr}:
+                    if is_known_address(key) or is_failed_address(key)[0]:
+                        return 0
+                _claim_price_retry(con, rid, d)
+                con.commit()
+                if attempted_ids is not None:
+                    attempted_ids.add(rid)
+                return rid
             cur = con.execute(
                 """INSERT INTO records (created_at, address, address_norm, price, agent,
                      phone, email, listing_url, step1, screenshots, area, source, conclusion)
@@ -442,15 +565,27 @@ def insert_record(d: dict) -> int:
             # 新记录入列即分配所属列表的固定显示 ID（末尾号+1）
             _assign_list_seq(con, new_id, conclusion)
             con.commit()
+            if attempted_ids is not None:
+                attempted_ids.add(new_id)
             return new_id
         finally:
             con.close()
 
 
-def update_record(record_id: int, **fields) -> None:
+def update_record(record_id: int, *, price_check=None, **fields) -> None:
     old = get_record(record_id)
     old_conclusion = (old or {}).get("conclusion") or ""
     cols, vals = [], []
+    if (price_check is None and old_conclusion in ("不通过", "待核查", "待重试")
+            and (old.get("price_check") or old["notes"])
+            and any(k in fields and fields[k] != old[k] for k in
+                    ("address", "listing_url", "price", "area", "notes", "conclusion", "reviewed",
+                     "step2", "step3", "step4"))):
+        # 人工修改过的淘汰决定优先，不能让旧预算标记再次覆盖。
+        price_check = {"manual": True}
+    if price_check is not None:
+        cols.append("price_check")
+        vals.append(json.dumps(price_check))
     for k, v in fields.items():
         if k not in _UPDATABLE:
             continue
@@ -473,7 +608,7 @@ def update_record(record_id: int, **fields) -> None:
             con.close()
     # 结论变化时维护三套固定 ID：新列表分配末尾号，旧列表重排递补
     new_conclusion = str(fields.get("conclusion") or "")
-    if new_conclusion and new_conclusion != old_conclusion and new_conclusion in _SEQ_COL:
+    if new_conclusion and new_conclusion != old_conclusion and (new_conclusion in _SEQ_COL or old_conclusion in _SEQ_COL):
         with _lock:
             con = _con()
             try:
@@ -504,6 +639,9 @@ def set_record_display_address(record_id: int, address: str) -> None:
 
 def _row_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
+    d["price_history"] = json.loads(d.get("price_history") or "[]")
+    d["retry34"] = bool(d.get("conclusion") == "待重试" and d.get("reviewed")
+                        and json.loads(d.get("price_check") or "{}").get("retry34"))
     try:
         d["screenshots"] = json.loads(d.get("screenshots") or "[]")
     except Exception:
@@ -532,7 +670,7 @@ def records_stats(keyword: str = "", source: str = "", date: str = "") -> dict:
     where = (" WHERE " + " AND ".join(conds)) if conds else ""
     con = _con()
     try:
-        out = {"通过": 0, "不通过": 0, "待人工": 0, "核查中": 0}
+        out = {"通过": 0, "不通过": 0, "待人工": 0, "待重试": 0, "待核查": 0, "核查中": 0}
         for k, n in con.execute(
                 "SELECT conclusion, COUNT(*) FROM records" + where + " GROUP BY conclusion",
                 args).fetchall():
@@ -633,6 +771,10 @@ def resolve_record_ids(seq_expr: str, conclusion: str = "") -> list[int]:
                 f"SELECT id, {col} AS s FROM records WHERE conclusion=?"
                 f" AND {col} IN ({marks})", (conclusion, *seqs)).fetchall()
             id_by_seq = {r["s"]: r["id"] for r in rows}
+        elif conclusion:
+            # 与 list_records 一致，临时状态展示物理 ID，不能套用全部列表的序号。
+            rows = con.execute("SELECT id FROM records WHERE conclusion=?", (conclusion,))
+            id_by_seq = {r["id"]: r["id"] for r in rows}
         else:
             rows = con.execute("SELECT id FROM records ORDER BY id").fetchall()
             id_by_seq = {i: r["id"] for i, r in enumerate(rows, 1)}

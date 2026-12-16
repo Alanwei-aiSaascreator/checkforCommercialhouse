@@ -19,9 +19,8 @@ PROXY_URL = os.environ.get("PROXY_URL", "")
 SMARTY_AUTH_ID = os.environ.get("SMARTY_AUTH_ID", "")
 SMARTY_AUTH_TOKEN = os.environ.get("SMARTY_AUTH_TOKEN", "")
 SMARTY_DAILY_LIMIT = int(os.environ.get("SMARTY_DAILY_LIMIT", "1000000"))
-# 挖房间号的免费通道：smarty.com 官网演示页自己用的公开 demo key（走站点额度，不耗我们账号）。
-# 置 SMARTY_DEMO_MINE=0 可关闭；该 key 随时可能被官方收紧，届时会退化为"挖不到房号"。
-SMARTY_DEMO_KEY = os.environ.get("SMARTY_DEMO_KEY", "21102174564513388")
+# 可选演示通道的 key 只从环境变量或本地配置读取，未配置时不调用该通道。
+SMARTY_DEMO_KEY = os.environ.get("SMARTY_DEMO_KEY", "")
 SMARTY_DEMO_MINE = os.environ.get("SMARTY_DEMO_MINE", "1") not in ("0", "false", "False")
 
 # DeepSeek 视觉模型（OpenAI 兼容接口）。优先级：环境变量 > data/config.json > 内置默认。
@@ -68,7 +67,7 @@ EMAIL_ENRICH_MIN_CONF = int(os.environ.get("EMAIL_ENRICH_MIN_CONF", "50"))
 
 def _load_config_json() -> None:
     """data/config.json 支持 {"smarty_auth_id": ..., "smarty_auth_token": ...,
-    "deepseek_api_key": ..., "proxy_url": ...}，优先级低于环境变量。"""
+    "smarty_demo_key": ..., "deepseek_api_key": ..., "proxy_url": ...}，优先级低于环境变量。"""
     p = DATA_DIR / "config.json"
     if not p.exists():
         return
@@ -77,9 +76,10 @@ def _load_config_json() -> None:
     except Exception:
         return
     global SMARTY_AUTH_ID, SMARTY_AUTH_TOKEN, DEEPSEEK_API_KEY, PROXY_URL, HUNTER_API_KEY, APOLLO_API_KEY
-    global DEEPSEEK_BASE_URL, DEEPSEEK_VISION_MODEL
+    global DEEPSEEK_BASE_URL, DEEPSEEK_VISION_MODEL, SMARTY_DEMO_KEY
     SMARTY_AUTH_ID = SMARTY_AUTH_ID or str(cfg.get("smarty_auth_id") or "")
     SMARTY_AUTH_TOKEN = SMARTY_AUTH_TOKEN or str(cfg.get("smarty_auth_token") or "")
+    SMARTY_DEMO_KEY = SMARTY_DEMO_KEY or str(cfg.get("smarty_demo_key") or "")
     DEEPSEEK_API_KEY = DEEPSEEK_API_KEY or str(cfg.get("deepseek_api_key") or "")
     # base_url / model：环境变量 > config.json > 内置默认（api.deepseek.com / deepseek-flash）
     DEEPSEEK_BASE_URL = (DEEPSEEK_BASE_URL or str(cfg.get("deepseek_base_url") or "")
