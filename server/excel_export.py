@@ -8,10 +8,15 @@
   仍按既有规则排除未裁剪的原始截图（_maps_时间戳 / _streetview_时间戳）；
   _photo_sv* 是已裁好的街景兜底展示图，照常计入房源照片。
 """
+import mimetypes
 import os
 import re
 import time
 from pathlib import Path
+
+# Windows 的 mimetypes 默认不认 .webp，openpyxl 保存时会 KeyError: '.webp'
+# （设备三实测导出 500）。注册一次，配合 _embed 里把 webp 转 PNG 双保险。
+mimetypes.add_type("image/webp", ".webp")
 
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
@@ -96,7 +101,21 @@ def _embed(ws, col_idx: int, row_idx: int, img_path: str):
     if not img_path or not Path(img_path).is_file():
         return
     try:
-        img = XLImage(img_path)
+        # openpyxl 对 webp 会转 PNG 数据，但 media 文件仍叫 .webp，
+        # 保存时查 mimetypes '.webp' 抛 KeyError（Windows 实测导出 500）。
+        # 这里先把 webp 转成真正的 PNG 再内嵌，扩展名和数据一致。
+        src = img_path
+        if Path(img_path).suffix.lower() == ".webp":
+            from io import BytesIO
+            from PIL import Image as PILImage
+            with PILImage.open(img_path) as im:
+                buf = BytesIO()
+                im.convert("RGB").save(buf, format="PNG")
+                buf.seek(0)
+            img = XLImage(buf)
+            img._webp_buf = buf  # 持有引用，避免 save 前被回收
+        else:
+            img = XLImage(src)
         ratio = min(_IMG_W / img.width, 96 / max(img.height, 1))
         img.width = int(img.width * ratio)
         img.height = int(img.height * ratio)
